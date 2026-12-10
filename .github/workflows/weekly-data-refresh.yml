@@ -1,4 +1,4 @@
-name: Weekly Nifty 500 data refresh
+name: Weekly multi-market data refresh (IN / US / CA)
 
 on:
   schedule:
@@ -13,7 +13,9 @@ permissions:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 90 (was 60): the job now also tops up US/CA daily + hourly bars
+    # (~1,800 daily + ~780 hourly symbols) on top of the Indian universe.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -37,12 +39,21 @@ jobs:
       - name: Bootstrap existing CA stock data (data/ca_stocks/ isn't in git either)
         run: python -c "from backtest_engine import ensure_ca_stock_data; ensure_ca_stock_data()"
 
+      - name: Bootstrap existing US hourly data (data/us_hourly/ isn't in git either)
+        # Tolerant like the daily US/CA bootstraps: missing zip asset ->
+        # no-op here, refresh_weekly_data.py falls back to the full hourly
+        # download (download_us_ca_hourly_data.py) and uploads the zip.
+        run: python -c "from backtest_engine import ensure_us_hourly_data; ensure_us_hourly_data()"
+
+      - name: Bootstrap existing CA hourly data (data/ca_hourly/ isn't in git either)
+        run: python -c "from backtest_engine import ensure_ca_hourly_data; ensure_ca_hourly_data()"
+
       - name: Configure git identity for the data/universes + F&O list commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Run weekly refresh (top up prices, refresh universe/F&O lists, re-upload stocks.zip, commit + push)
+      - name: Run weekly refresh (top up IN/US/CA daily+hourly prices and index files, refresh universe/F&O lists, synthetic CDR history, re-upload stock/hourly zips, commit + push)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/refresh_weekly_data.py

@@ -31,13 +31,18 @@ in data/ca_stocks/, see scripts/download_us_data.py / download_ca_data.py):
      three fast binary files per market instead of parsing ~1000 CSVs
      itself (which used to be the dominant cost of a cold start, paid out
      TWICE on the Backtest page alone).
-  4. Re-zips data/stocks/ and data/us_stocks/ (CSVs + the Parquet cache
-     each) and re-uploads them as the stocks.zip / us_stocks.zip GitHub
-     Release assets the deployed app bootstraps from (gh release upload
-     --clobber) -- both directories are gitignored (too large for git),
-     this is the only way the deployed app sees the refresh. A failure
-     uploading us_stocks.zip specifically warns but does NOT fail the run
-     -- the Indian refresh must never be blocked by the newer US asset.
+  4. Re-zips data/stocks/, data/us_stocks/ and data/ca_stocks/ (CSVs + the
+     Parquet cache each) and data/us_hourly/ + data/ca_hourly/ (CSVs;
+     hourly bars are topped up with the last 14 days and trimmed to a
+     rolling 730-day window, see topup_us_hourly/topup_ca_hourly) and
+     re-uploads them as the stocks.zip / us_stocks.zip / ca_stocks.zip /
+     us_hourly.zip / ca_hourly.zip GitHub Release assets the deployed app
+     bootstraps from (gh release upload --clobber) -- all directories are
+     gitignored (too large for git), this is the only way the deployed app
+     sees the refresh. A failure uploading a US/CA zip specifically warns
+     but does NOT fail the run -- the Indian refresh must never be blocked
+     by the newer assets. (India's own hourly/15min/30min dirs remain
+     bootstrap-only, as before.)
   5. Commits and pushes data/index/, data/universes/, and data/fno_stocks.csv
      (these ARE small enough to live in git directly). data/index/ was
      topped up in step 1 but NOT committed here for a long stretch -- a
@@ -78,9 +83,13 @@ sys.path.insert(0, str(ROOT))
 STOCKS_DIR = ROOT / "data" / "stocks"
 US_STOCKS_DIR = ROOT / "data" / "us_stocks"
 CA_STOCKS_DIR = ROOT / "data" / "ca_stocks"
+US_HOURLY_DIR = ROOT / "data" / "us_hourly"
+CA_HOURLY_DIR = ROOT / "data" / "ca_hourly"
 INDEX_DIR = ROOT / "data" / "index"
 
 TOPUP_PERIOD = "45d"
+HOURLY_TOPUP_PERIOD = "14d"  # weekly job only needs the newly formed bars; files keep a rolling 730d window (Yahoo's 60m cap)
+HOURLY_WINDOW_DAYS = 730
 MAX_RETRIES = 3
 RETRY_SLEEP = 5
 
@@ -138,6 +147,96 @@ def topup_one_ca(path: Path, symbol: str) -> bool:
         if _usable_fresh(fresh):
             return _merge_fresh(path, fresh)
     return False
+
+
+def download_recent_hourly(ticker: str):
+    """Hourly counterpart of download_recent (14d of 60m bars)."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            df = yf.download(ticker, period=HOURLY_TOPUP_PERIOD, interval="60m",
+                             progress=False, auto_adjust=False, threads=False)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                return df
+            return None
+        except Exception as e:
+            if attempt == MAX_RETRIES:
+                print(f"  FAILED {ticker}: {e}", file=sys.stderr)
+                return None
+            time.sleep(RETRY_SLEEP)
+    return None
+
+
+def _trim_hourly_window(path: Path) -> None:
+    """Keep only the trailing HOURLY_WINDOW_DAYS of bars (Yahoo's 60m cap) so
+    weekly merges don't grow the files unboundedly like a fresh download."""
+    try:
+        df = pd.read_csv(path, index_col=0, parse_dates=True)
+    except Exception:
+        return
+    if df.empty:
+        return
+    cutoff = df.index.max() - pd.Timedelta(days=HOURLY_WINDOW_DAYS)
+    trimmed = df[df.index >= cutoff]
+    if len(trimmed) != len(df):
+        trimmed.to_csv(path)
+
+
+def _topup_hourly_market(out_dir: Path, candidates_of, label: str, symbols=None):
+    """Weekly top-up for one hourly directory (US/CA): bulk-fetch the last
+    HOURLY_TOPUP_PERIOD of 60m bars per chunk, merge into existing files
+    (fresh rows win on overlap), trim to the rolling window. Empty dir
+    (no zip asset uploaded yet) falls back to the full download in
+    download_us_ca_hourly_data.py, mirroring the daily markets."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if symbols is None:
+        symbols = sorted(f.stem for f in out_dir.glob("*.csv"))
+    if not symbols:
+        print(f"{out_dir} is empty -- running the full hourly download "
+              f"(scripts/download_us_ca_hourly_data.py) instead of a top-up...")
+        import download_us_ca_hourly_data as hoc
+        files, fmt, failed_name = hoc.MARKETS[out_dir.name]
+        hoc.download_market(out_dir.name, files, fmt, failed_name)
+        return
+    import download_us_ca_hourly_data as hoc
+
+    print(f"Topping up {len(symbols)} {label} hourly symbols in {out_dir} (period={HOURLY_TOPUP_PERIOD})...")
+    failed = []
+    for start in tqdm(range(0, len(symbols), 25), desc=f"Topping up {out_dir.name}"):
+        chunk = symbols[start:start + 25]
+        primary = [candidates_of(s)[0] for s in chunk]
+        try:
+            bulk = yf.download(primary, period=HOURLY_TOPUP_PERIOD, interval="60m",
+                               progress=False, auto_adjust=False, threads=True)
+        except Exception as e:
+            print(f"  Chunk starting {chunk[0]} failed wholesale ({e}) -- retrying per-symbol.",
+                  file=sys.stderr)
+            bulk = None
+        for sym in chunk:
+            path = out_dir / f"{sym}.csv"
+            df = hoc._slice_ticker(bulk, candidates_of(sym)[0]) if bulk is not None else pd.DataFrame()
+            if not hoc._usable(df):
+                for tk in candidates_of(sym):
+                    df = download_recent_hourly(tk)
+                    if hoc._usable(df):
+                        break
+            if not hoc._usable(df) or not _merge_fresh(path, df):
+                failed.append(sym)
+                continue
+            _trim_hourly_window(path)
+        time.sleep(0.3)
+    print(f"  {len(symbols) - len(failed)} refreshed, {len(failed)} failed (kept as-is).")
+    if failed:
+        print("  Failed:", failed[:20], "..." if len(failed) > 20 else "")
+
+
+def topup_us_hourly(symbols=None):
+    return _topup_hourly_market(US_HOURLY_DIR, lambda s: [s], "US", symbols)
+
+
+def topup_ca_hourly(symbols=None):
+    return _topup_hourly_market(CA_HOURLY_DIR, lambda s: [f"{s}.TO", f"{s}.V"], "CA", symbols)
 
 
 def topup_stocks():
@@ -308,6 +407,14 @@ def reupload_ca_stocks_zip():
     return reupload_zip(CA_STOCKS_DIR, "ca_stocks.zip", "ca_stocks.zip", check=False)
 
 
+def reupload_us_hourly_zip():
+    return reupload_zip(US_HOURLY_DIR, "us_hourly.zip", "us_hourly.zip", check=False)
+
+
+def reupload_ca_hourly_zip():
+    return reupload_zip(CA_HOURLY_DIR, "ca_hourly.zip", "ca_hourly.zip", check=False)
+
+
 def commit_and_push():
     print("Committing data/index/, data/universes/, and data/fno_stocks.csv...")
     subprocess.run(
@@ -345,6 +452,8 @@ def main():
     topup_indices()
     topup_us_indices()
     topup_ca_indices()
+    topup_us_hourly()
+    topup_ca_hourly()
     refresh_universe_lists()
     rebuild_consolidated_cache(STOCKS_DIR)
     rebuild_consolidated_cache(US_STOCKS_DIR)
@@ -352,6 +461,8 @@ def main():
     reupload_stocks_zip()
     reupload_us_stocks_zip()
     reupload_ca_stocks_zip()
+    reupload_us_hourly_zip()
+    reupload_ca_hourly_zip()
     commit_and_push()
     print("\nWeekly refresh complete. The deployed Streamlit Cloud app still needs a manual "
           "Reboot to pick up the refreshed stocks.zip.")
