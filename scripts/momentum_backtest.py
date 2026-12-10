@@ -13,12 +13,13 @@ sys.path.insert(0, str(ROOT))
 from backtest_engine import build_trade_log, run_full_backtest, yearly_table  # noqa: E402
 
 # ---- strategy parameters ----
+UNIVERSE = "Nifty 500"        # or "S&P 500" / "NASDAQ-100" (US, data/us_stocks/) / any other UNIVERSES label
 PRICE_COL = "Adj Close"       # or "Close"
-LOOKBACK_MONTHS = 12
+LOOKBACK_MONTHS = 10
 SKIP_MONTHS = 1
 HOLD_MONTHS = 1
-N_STOCKS = 30
-MIN_PRICE = 10.0
+N_STOCKS = 10
+MIN_PRICE = 10.0  # Rs for Nifty 500; use 1.0 for S&P 500 / Canada 500 (see default_min_price_for_universe)
 USE_MEMBERSHIP_FILTER = True
 USE_EXIT_BAND = False    # turnover-reduction: keep a held stock until its rank falls below N*(1+EXIT_BAND_PCT/100)
 EXIT_BAND_PCT = 0.0
@@ -46,6 +47,7 @@ def main():
         stoploss_pct=STOPLOSS_PCT,
         max_reentries=MAX_REENTRIES,
         use_execution_lag=USE_EXECUTION_LAG,
+        universe=UNIVERSE,
     )
 
     mp = result["monthly_prices"]
@@ -59,7 +61,7 @@ def main():
     for k, v in result["strategy_stats"].items():
         print(f"  {k}: {v:.2%}" if k != "Sharpe" else f"  {k}: {v:.2f}")
 
-    print("\n=== Benchmark (Nifty 500) ===")
+    print(f"\n=== Benchmark ({result['benchmark_label']}) ===")
     for k, v in result["benchmark_stats"].items():
         print(f"  {k}: {v:.2%}" if k != "Sharpe" else f"  {k}: {v:.2f}")
 

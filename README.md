@@ -77,6 +77,93 @@ doesn't reliably support plain synchronous psycopg2 connections).
 - `data/failed_symbols.txt` / `data/failed_historical_symbols.txt` — symbols yfinance couldn't fetch. Re-run the relevant download script to retry (existing files are skipped).
 - `data/no_pre2008_data_symbols.txt` — symbols `backfill_stocks_1998.py` couldn't extend past their existing (2008-starting) history -- Yahoo genuinely has nothing earlier for them (later IPO, later addition to Yahoo's own coverage, etc.), not a bug.
 
+## US & Canada universes: S&P 500 (≈ Nifty 500), NASDAQ-100 (≈ Nifty 100), Canada 500 (≈ S&P 500)
+
+The Universe selector on the Backtest page, Stock Ranker, and SIP Simulator also offers the
+two US counterparts to this app's two headline Indian universes, paired by size, plus the
+Canadian broad-market equivalent of the S&P 500:
+
+| Universe           | Matched to   | Benchmark shown        | Constituents (`data/universes/`) | Prices (`data/…`)   |
+|--------------------|--------------|------------------------|----------------------------------|---------------------|
+| **S&P 500**        | Nifty 500    | S&P 500 (`^GSPC`)      | `sp500.csv` (~500)               | `us_stocks/*.csv`   |
+| **NASDAQ-100**     | Nifty 100    | NASDAQ-100 (`^NDX`)    | `nasdaq100.csv` (~100)           | `us_stocks/*.csv`   |
+| **Canada 500**     | S&P 500      | S&P/TSX Composite (`^GSPTSE`) | `tsxcomposite.csv` (~260*) | `ca_stocks/*.csv`   |
+| **US CDRs (CAD Hedged)** | —    | S&P 500 CAD Hedged (XSP.TO) | `uscdrs.csv` (~40) | `ca_stocks/*.csv`   |
+
+\* Canada has no 500-stock cap-weighted index — “Canada 500” is the S&P/TSX Composite
+under its requested label: all of that index's current constituents (~220–240, in CAD via
+Yahoo `.TO` tickers) **plus** the CIBC CAD-hedged CDRs on TSX (NVDA, AAPL, MSFT, … — daily
+notional FX hedge via CDR-ratio adjustments; hedge spread ≤0.60%/yr plus forward-points
+drag/bonus). CDR listings began Jan-2022; each CDR file's pre-listing portion is a
+**synthetic reconstruction** anchored backward from its actual listing-date price
+(USD returns + daily BoC−Fed forward premium − 0.60% spread; see
+`scripts/build_synthetic_cdr_history.py`) so long-window backtests can include the
+underlyings before the CDR existed — as-if research data, **immutable once generated**
+(weekly updates only extend the actual portion), not tradable prices from that era.
+The separate **US CDRs (CAD Hedged)** universe is those ~40 CDRs alone, benchmarked to
+XSP (iShares S&P 500 CAD-Hedged ETF, Yahoo history from 2002). Coverage of the rest of
+the S&P 500 in CAD: BMO's newer CDR program (~40 US names under Z-prefixed tickers like
+ZNVD, launched Oct-2025) mostly duplicates CIBC underlyings (plus ~13 extra: ADBE, AVGO,
+COIN, LLY, LULU, MU, PLTR, SMCI, APO, NOC, VST, COP, HOOD) but Yahoo carries no prices
+for Z-tickers yet, so they are excluded for now; full-index hedged exposure in one
+instrument exists via hedged index ETFs (XSP/VSP/ZUE.TO) — used here as the CDR-only
+benchmark — and a synthetic hedged series for all ~503 names would require modelling
+the forward premium ourselves (not implemented).
+
+Picking one of these universes switches the price directory to `data/us_stocks/` or
+`data/ca_stocks/` (never mixed into `data/stocks/` -- the loaders default there, so foreign
+tickers in that folder would leak into Indian backtests), switches the benchmark line to
+the matched index
+(`data/index/SP500.csv` / `NASDAQ100.csv` / `TSX.csv`; symmetrically, picking **Nifty 100**
+now benchmarks against `data/index/NIFTY100.csv`, Yahoo `^CNX100`, history from 2005-11-30 --
+every other universe keeps the Nifty 500 benchmark, as before), and prices the
+minimum-price filter in the universe's currency (USD / CAD). Constituents are current
+snapshots from Wikipedia
+(`scripts/get_us_universes.py` -- symbols stored in Yahoo form, e.g. `BRK-B`;
+`scripts/get_ca_universes.py` -- TSX tickers in Yahoo slug form, e.g. `AP-UN` for AP.UN),
+and prices are daily OHLCV from 1998-01-01 via yfinance (`scripts/download_us_data.py` /
+`scripts/download_ca_data.py`, bulk download with `.TO`→`.V` fallback for Canada;
+`data/us_stocks/` and `data/ca_stocks/` are gitignored and ship as the `us_stocks.zip` /
+`ca_stocks.zip` GitHub Release assets, exactly like `data/stocks/`/`stocks.zip`).
+
+First-time setup on a new deployment (one-off):
+
+```
+python scripts/get_us_universes.py   # writes data/universes/{sp500,nasdaq100}.csv
+python scripts/download_us_data.py   # writes data/us_stocks/*.csv + SP500/NASDAQ100 index files
+python scripts/get_ca_universes.py   # writes data/universes/tsxcomposite.csv
+python scripts/download_ca_data.py   # writes data/ca_stocks/*.csv + TSX index file
+# ship the prices to the deployed app (same data-v1 release as stocks.zip):
+(cd data/us_stocks && zip -r ../us_stocks.zip *.csv)
+gh release upload data-v1 data/us_stocks.zip --clobber
+(cd data/ca_stocks && zip -r ../ca_stocks.zip *.csv)
+gh release upload data-v1 data/ca_stocks.zip --clobber
+```
+
+After that the weekly refresh (`scripts/refresh_weekly_data.py`, Saturday job) tops up the
+US and Canadian CSVs/indices, refreshes their universe lists, rebuilds their consolidated
+Parquet caches, and re-uploads `us_stocks.zip` / `ca_stocks.zip` alongside `stocks.zip`
+(a failed US/CA upload warns but never blocks the Indian refresh).
+
+**Limitations -- read before trusting US results:**
+
+- **Survivorship bias, like every non-Nifty-500 universe:** there is no point-in-time
+  membership calendar for the US/Canadian indices here (the Nifty 500 calendar is
+  NSE-specific). Today's members are applied across all history back to 1998; stocks
+  since removed from any of these indices are invisible (the TSX Composite also churns
+  more small caps than the S&P 500, so long-history Canadian results are rougher).
+- **India-only overlays are disabled for non-Indian universes** (shown greyed-out with an
+  explanation): the point-in-time membership toggle, the GOLDBEES-vs-Nifty-500 regime
+  filter, MTF leverage, and the India cost/tax simulation (STT/Rs capital-gains rules --
+  US/Canadian results are gross of local costs and taxes).
+- **Swing Trading and ETF EMA/RS Rotation don't offer US/Canadian universes/fixtures** --
+  their intraday/ETF-leg datasets are NSE-specific (Upstox/Yahoo `.NS` sessions, Indian
+  ETFs). The Correction Lumpsum page does include S&P 500 / NASDAQ-100 / S&P/TSX
+  Composite / Nifty 100 as instruments (index levels only, no stock data needed).
+- Saved Strategies work for US/Canadian universes too (the universe label is saved like
+  any other; `momentum_strategy.py` applies the market's price directory/benchmark and
+  forces the India-only toggles off).
+
 ## Data sanity filter (implausible pre-2008 return artifacts)
 
 Backtesting the newly-extended 1998-2007 history surfaced 110 of ~1,089 symbols
@@ -156,6 +243,11 @@ snapshot-approximated rather than event-exact.
 
 - `scripts/get_nifty500_list.py` — re-fetch the current constituent list.
 - `scripts/download_data.py` — download/refresh the current 500 stocks + index price history.
+- `scripts/get_us_universes.py` — re-fetch the current S&P 500 + NASDAQ-100 constituent lists (Wikipedia) into `data/universes/`.
+- `scripts/download_us_data.py` — download/refresh S&P 500 + NASDAQ-100 stock prices (1998–present, into `data/us_stocks/`) + the SP500/NASDAQ100 index levels.
+- `scripts/get_ca_universes.py` — re-fetch the current S&P/TSX Composite constituent list (Wikipedia) into `data/universes/tsxcomposite.csv` (the "Canada 500" universe).
+- `scripts/download_ca_data.py` — download/refresh TSX Composite stock prices in CAD (1998–present, Yahoo `.TO` with `.V` fallback, into `data/ca_stocks/`) + the TSX index level (`^GSPTSE`).
+- `scripts/build_synthetic_cdr_history.py` — prepend synthetic pre-listing hedged history to each CDR file in `data/ca_stocks/` (anchored at its listing-date price; immutable once written, fill-missing only on updates).
 - `scripts/download_etfs.py` — download/refresh the 5 India ETFs.
 - `scripts/build_membership_calendar.py` — rebuild the point-in-time membership calendar (see above).
 - `scripts/fetch_membership_snapshots.py` — refetch the Wayback Machine snapshot CSVs used to patch the post-2020 gap.
@@ -168,6 +260,10 @@ snapshot-approximated rather than event-exact.
 
 ```
 python scripts\download_data.py               # refresh current-500 + index data
+python scripts\get_us_universes.py            # refresh S&P 500 + NASDAQ-100 constituent lists
+python scripts\download_us_data.py            # refresh US (S&P 500/NASDAQ-100) prices + index levels
+python scripts\get_ca_universes.py            # refresh S&P/TSX Composite constituent list
+python scripts\download_ca_data.py            # refresh Canada (TSX Composite) prices + index level
 python scripts\download_historical_stocks.py  # refresh historical/delisted-constituent data
 python scripts\momentum_backtest.py           # run with fixed CLI parameters
 streamlit run app.py                          # interactive portal

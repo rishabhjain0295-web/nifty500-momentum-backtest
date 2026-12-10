@@ -23,30 +23,42 @@ import streamlit as st
 
 from backtest_engine import (
     MUTUAL_FUNDS,
-    NSE_UNIVERSES,
+    UNIVERSES,
     apply_execution_lag,
+    drop_incomplete_periods,
     ensure_mutual_fund_data,
     ensure_stock_data,
+    currency_for_universe,
+    default_min_price_for_universe,
+    ensure_stock_data_for_universe,
+    is_ca_universe,
+    is_us_universe,
     run_backtest,
+    stocks_dir_for_universe,
 )
 from leverage_engine import apply_mtf_leverage
 from sip_engine import simulate_dynamic_sip, simulate_lumpsum_on_drawdown, simulate_plain_sip
 from streamlit_cache import (
+    _save_universe_choice,
     cached_load_daily_prices,
     cached_load_liquid,
     cached_load_membership,
     cached_load_mutual_fund_nav,
     cached_load_prices,
     cached_load_universe_symbols,
+    sync_universe_widget,
 )
 
-st.set_page_config(page_title="Nifty 500 SIP Simulator", layout="wide")
+_universe_for_title = st.session_state.get("universe_select", "Nifty 500")
+if _universe_for_title not in UNIVERSES:
+    _universe_for_title = "Nifty 500"
+st.set_page_config(page_title=f"{_universe_for_title} SIP Simulator", layout="wide")
 
 with st.spinner("Fetching price data (first run only)..."):
     ensure_stock_data()
     ensure_mutual_fund_data()
 
-st.title("SIP Simulator")
+st.title(f"{_universe_for_title} SIP Simulator")
 st.caption(
     "A plain monthly SIP into the momentum strategy. Optionally (enable in the sidebar) "
     "compare against a Dynamic SIP that splits between the strategy and a liquid fund, going "
@@ -57,15 +69,35 @@ st.caption(
 
 with st.sidebar:
     st.header("Universe")
-    universe_options = list(NSE_UNIVERSES.keys())
+    universe_options = list(UNIVERSES.keys())
+    # Shared selection with the Backtest/Ranker pages (see app.py).
+    sync_universe_widget("sip_universe", universe_options)
     universe_label = st.selectbox(
-        "Universe", universe_options, index=universe_options.index("Nifty 500"),
-        help="Restricts stock selection to one NSE index's CURRENT constituents (a snapshot, "
+        "Universe", universe_options, index=universe_options.index("Nifty 500"), key="sip_universe",
+        on_change=_save_universe_choice, args=("sip_universe",),
+        help="Restricts stock selection to one index's CURRENT constituents (a snapshot, "
              "not point-in-time -- NSE doesn't publish historical inclusion/exclusion logs for "
              "these indices the way it does for the Nifty 500). Nifty 500 uses the point-in-time "
              "membership calendar below instead when that toggle is on, so picking it here "
-             "doesn't restrict anything further."
+             "doesn't restrict anything further. S&P 500 / NASDAQ-100 are the US counterparts "
+             "of Nifty 500 / Nifty 100 by size, priced in USD from data/us_stocks/; Canada 500 "
+             "(S&P/TSX Composite) is priced in CAD from data/ca_stocks/."
     )
+    is_us = is_us_universe(universe_label)
+    is_ca = is_ca_universe(universe_label)
+    is_non_india = is_us or is_ca
+    stocks_dir = stocks_dir_for_universe(universe_label)
+    ccy = currency_for_universe(universe_label)  # Rs (NSE) / USD (US) / CAD (Canada) for all money labels
+    market_data_ok = True
+    if is_non_india:
+        _dl_script = "scripts/download_us_data.py" if is_us else "scripts/download_ca_data.py"
+        with st.spinner(f"Fetching {stocks_dir.name} price data (first run only)..."):
+            market_data_ok = ensure_stock_data_for_universe(universe_label)
+        if not market_data_ok:
+            st.warning(
+                f"Price data (data/{stocks_dir.name}/) isn't available on this deployment yet -- "
+                f"run `python {_dl_script}` (see README)."
+            )
     allowed_symbols = cached_load_universe_symbols(universe_label) if universe_label != "Nifty 500" else None
     if allowed_symbols is not None:
         st.caption(f"Restricted to the current {len(allowed_symbols)} constituents of {universe_label}.")
@@ -101,8 +133,17 @@ with st.sidebar:
 
     st.header("Universe & data")
     price_col = st.selectbox("Price field", ["Adj Close", "Close"], index=0)
-    min_price = st.number_input("Minimum price filter (Rs)", min_value=0.0, value=10.0, step=5.0)
-    use_membership_filter = st.checkbox("Enforce point-in-time index membership", value=True)
+    min_price = st.number_input(
+        f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,
+        value=default_min_price_for_universe(universe_label), step=5.0,  # Rs10 IN / $1 US+CA / $0 CDRs (see app.py)
+    )
+    use_membership_filter = st.checkbox(
+        "Enforce point-in-time index membership", value=True, disabled=is_non_india,
+        help="Nifty 500-only calendar -- unavailable for US universes (they use a "
+             "current-constituents snapshot instead; see the Universe selector above).",
+    )
+    if is_non_india:
+        use_membership_filter = False
 
     use_custom_start = st.checkbox(
         "Custom start date", value=False,
@@ -125,13 +166,16 @@ with st.sidebar:
 
     st.header("MTF Leverage Overlay")
     use_leverage = st.checkbox(
-        "Enable MTF leverage overlay", value=False,
+        "Enable MTF leverage overlay", value=False, disabled=is_non_india,
         help="Optional, two-stage drawdown-triggered leverage on the underlying momentum "
              "strategy's own returns -- applied BEFORE the SIP/Dynamic SIP/Lumpsum simulations "
              "below, so all of them reflect the leveraged returns uniformly when this is on "
              "(Dynamic SIP's own drawdown trigger will then react to the leveraged, larger "
-             "swings too)."
+             "swings too). MTF is an Indian broker product, so this overlay is unavailable "
+             "for US universes."
     )
+    if is_non_india:
+        use_leverage = False
     if use_leverage:
         lev_trigger1_pct = st.slider(
             "Leg 1 trigger: month return <= -X%", min_value=1.0, max_value=30.0, value=7.0, step=0.5,
@@ -163,7 +207,7 @@ with st.sidebar:
         )
 
     st.header("SIP parameters")
-    sip_amount = st.number_input("Monthly SIP amount (Rs)", min_value=500.0, value=10000.0, step=500.0)
+    sip_amount = st.number_input(f"Monthly SIP amount ({ccy})", min_value=500.0, value=10000.0, step=500.0)
 
     st.header("Dynamic SIP")
     use_dynamic = st.checkbox(
@@ -178,8 +222,8 @@ with st.sidebar:
     if use_dynamic:
         strategy_alloc_pct = st.slider(
             "Normal-mode allocation to strategy (%)", min_value=10, max_value=100, value=70, step=5,
-            help="The rest goes to the liquid fund (LIQUIDBEES). E.g. 70 means Rs 7,000 of a "
-                 "Rs 10,000 SIP goes to the strategy, Rs 3,000 to the liquid fund."
+            help=f"The rest goes to the liquid fund (LIQUIDBEES). E.g. 70 means {ccy} 7,000 of a "
+                 f"{ccy} 10,000 SIP goes to the strategy, {ccy} 3,000 to the liquid fund."
         )
         drawdown_trigger_pct = st.slider(
             "Drawdown that triggers full allocation (%)", min_value=1, max_value=50, value=15, step=1,
@@ -206,7 +250,7 @@ with st.sidebar:
     lumpsum_drawdown_pct = 15.0
     lumpsum_reset_pct = 0.0
     if use_lumpsum:
-        lumpsum_amount = st.number_input("Lumpsum amount per trigger (Rs)", min_value=1000.0, value=100000.0, step=5000.0)
+        lumpsum_amount = st.number_input(f"Lumpsum amount per trigger ({ccy})", min_value=1000.0, value=100000.0, step=5000.0)
         lumpsum_drawdown_pct = st.slider(
             "Drawdown that triggers a lumpsum (%)", min_value=1, max_value=50, value=15, step=1,
             help="Invests the lumpsum the first time the strategy's NAV falls this far below "
@@ -232,9 +276,12 @@ with st.sidebar:
     )
     compare_fund = fund_choice if fund_choice != "None" else None
 
-monthly_prices = cached_load_prices(price_col)
+if is_non_india and not market_data_ok:
+    st.stop()
+
+monthly_prices = drop_incomplete_periods(cached_load_prices(price_col, stocks_dir=stocks_dir))
 membership = None
-if use_membership_filter:
+if use_membership_filter and not is_non_india:
     membership = cached_load_membership(tuple(monthly_prices.index.values), tuple(monthly_prices.columns))
 liquid_px = cached_load_liquid(price_col)
 
@@ -245,7 +292,7 @@ strat_rets, holdings_history = run_backtest(
 )
 
 if use_execution_lag and len(strat_rets) > 0:
-    daily_close, daily_open = cached_load_daily_prices(price_col)
+    daily_close, daily_open = cached_load_daily_prices(price_col, stocks_dir)
     exec_lag_overlay = apply_execution_lag(monthly_prices, daily_close, daily_open, holdings_history)
     for m_date, r in exec_lag_overlay.items():
         if m_date in strat_rets.index:
@@ -303,7 +350,7 @@ if compare_fund is not None:
 
 
 def fmt_rs(x: float) -> str:
-    return f"Rs {x:,.0f}"
+    return f"{ccy} {x:,.0f}"  # currency follows the selected universe (Rs/USD/CAD)
 
 
 def fmt_pct(x: float) -> str:
@@ -339,7 +386,7 @@ if fund_sip is not None:
             delta=f"{diff_dynamic_fund / fund_sip['final_value']:.1%}" if fund_sip["final_value"] else None,
         )
     st.caption(
-        f"{compare_fund} SIP invested Rs {fund_sip['total_invested']:,.0f} over "
+        f"{compare_fund} SIP invested {ccy} {fund_sip['total_invested']:,.0f} over "
         f"{len(fund_sip['value'])} months (its own window -- starts later than the strategy's "
         f"if the fund's history is shorter)."
     )
@@ -387,7 +434,7 @@ if fund_sip is not None:
         name=f"{compare_fund} SIP", line=dict(dash="dashdot"),
     ))
 fig.update_layout(
-    yaxis_type="log", yaxis_title="Portfolio value (Rs, log scale)",
+    yaxis_type="log", yaxis_title=f"Portfolio value ({ccy}, log scale)",
     legend=dict(orientation="h", yanchor="bottom", y=1.02),
     margin=dict(t=30, l=10, r=10, b=10), height=450,
 )
@@ -462,7 +509,7 @@ if use_dynamic:
         fig2.add_trace(go.Scatter(x=dynamic["liquid_value"].index, y=dynamic["liquid_value"].values,
                                    name="In liquid fund", stackgroup="one"))
         fig2.update_layout(
-            yaxis_title="Rs", legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            yaxis_title=ccy, legend=dict(orientation="h", yanchor="bottom", y=1.02),
             margin=dict(t=30, l=10, r=10, b=10), height=350,
         )
         st.plotly_chart(fig2, width="stretch")
@@ -499,7 +546,7 @@ if lumpsum is not None:
                                        name="Lumpsum invested", line=dict(dash="dot", color="gray")))
         fig_lump.add_trace(go.Scatter(x=lumpsum["value"].index, y=lumpsum["value"].values, name="Lumpsum sleeve value"))
         fig_lump.update_layout(
-            yaxis_title="Rs", legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            yaxis_title=ccy, legend=dict(orientation="h", yanchor="bottom", y=1.02),
             margin=dict(t=30, l=10, r=10, b=10), height=350,
         )
         st.plotly_chart(fig_lump, width="stretch")
@@ -514,7 +561,7 @@ if lumpsum is not None:
             fig_combined.add_trace(go.Scatter(x=dynamic["value"].index, y=dynamic["value"].values, name="Dynamic SIP alone"))
             fig_combined.add_trace(go.Scatter(x=combined_dynamic.index, y=combined_dynamic.values, name="Dynamic SIP + Lumpsum"))
         fig_combined.update_layout(
-            yaxis_type="log", yaxis_title="Portfolio value (Rs, log scale)",
+            yaxis_type="log", yaxis_title=f"Portfolio value ({ccy}, log scale)",
             legend=dict(orientation="h", yanchor="bottom", y=1.02),
             margin=dict(t=30, l=10, r=10, b=10), height=400,
         )

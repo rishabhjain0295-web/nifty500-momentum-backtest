@@ -7,7 +7,11 @@ separate from backtest_engine.py so that module stays Streamlit-agnostic
 import pandas as pd
 import streamlit as st
 
+from pathlib import Path
+
 from backtest_engine import (
+    HOURLY_DIR,
+    STOCKS_DIR,
     load_2h_ohlc,
     load_15min_full_ohlc,
     load_30min_upstox_full_ohlc,
@@ -26,19 +30,23 @@ from backtest_engine import (
     load_membership_matrix,
     load_mutual_fund_nav,
     load_prices,
+    load_universe_df,
     load_universe_symbols,
 )
 from ema_rs_rotation_engine import load_data as load_ema_rs_data
 
 
 @st.cache_data(show_spinner="Loading stock price history...")
-def cached_load_prices(price_col: str, freq: str = "ME") -> pd.DataFrame:
-    return load_prices(price_col, freq)
+def cached_load_prices(price_col: str, freq: str = "ME", stocks_dir: Path = STOCKS_DIR) -> pd.DataFrame:
+    # stocks_dir selects the market: data/stocks/ (default, NSE) or
+    # data/us_stocks/ (S&P 500 / NASDAQ-100) -- see stocks_dir_for_universe.
+    # Path is hashable, so it works as part of the cache key.
+    return load_prices(price_col, freq, stocks_dir)
 
 
 @st.cache_data(show_spinner="Loading benchmark...")
-def cached_load_benchmark(price_col: str, freq: str = "ME") -> pd.Series:
-    return load_benchmark(price_col, freq)
+def cached_load_benchmark(price_col: str, freq: str = "ME", benchmark_file: str = "NIFTY500.csv") -> pd.Series:
+    return load_benchmark(price_col, freq, benchmark_file)
 
 
 @st.cache_data(show_spinner="Loading gold price history...")
@@ -47,8 +55,8 @@ def cached_load_gold(price_col: str) -> pd.Series:
 
 
 @st.cache_data(show_spinner="Loading daily price history...")
-def cached_load_daily_prices(price_col: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-    return load_daily_prices(price_col)
+def cached_load_daily_prices(price_col: str, stocks_dir: Path = STOCKS_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+    return load_daily_prices(price_col, stocks_dir)
 
 
 @st.cache_data(show_spinner="Loading point-in-time membership calendar...")
@@ -67,23 +75,23 @@ def cached_load_liquid(price_col: str) -> pd.Series:
 
 
 @st.cache_data(show_spinner="Loading daily OHLC history for swing trading (this can take ~20s)...")
-def cached_load_daily_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    return load_daily_ohlc()
+def cached_load_daily_ohlc(stocks_dir: Path = STOCKS_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    return load_daily_ohlc(stocks_dir)
 
 
 @st.cache_data(show_spinner="Loading hourly price history for the EMA swing strategy...")
-def cached_load_hourly_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
-    return load_hourly_ohlc()
+def cached_load_hourly_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+    return load_hourly_ohlc(hourly_dir)
 
 
 @st.cache_data(show_spinner="Loading hourly OHLC history for the ORB strategy...")
-def cached_load_hourly_full_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    return load_hourly_full_ohlc()
+def cached_load_hourly_full_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    return load_hourly_full_ohlc(hourly_dir)
 
 
 @st.cache_data(show_spinner="Building 2-hour bars from hourly price history...")
-def cached_load_2h_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
-    return load_2h_ohlc()
+def cached_load_2h_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+    return load_2h_ohlc(hourly_dir)
 
 
 @st.cache_data(show_spinner="Loading 15-minute OHLC history for the RSI Reversal strategy (~60 day window)...")
@@ -116,6 +124,11 @@ def cached_load_universe_symbols(name: str) -> set[str]:
     return load_universe_symbols(name)
 
 
+@st.cache_data(show_spinner="Loading universe constituent list...")
+def cached_load_universe_df(name: str) -> pd.DataFrame:
+    return load_universe_df(name)
+
+
 @st.cache_data(show_spinner="Loading price history for correction-triggered lumpsum...")
 def cached_load_correction_instrument(name: str, price_col: str) -> pd.Series:
     return load_correction_instrument_daily(name, price_col)
@@ -129,3 +142,34 @@ def cached_load_mutual_fund_nav(name: str) -> pd.Series:
 @st.cache_data(show_spinner="Loading spot index / ETF price history...")
 def cached_load_ema_rs_data(equity_leg: str, price_col: str) -> tuple[pd.Series, dict, str]:
     return load_ema_rs_data(equity_leg, price_col)
+
+
+# --- Shared Universe selection across pages ---------------------------------
+# The Backtest, Stock Ranker and SIP pages share ONE logical selection,
+# stored as a plain (non-widget) session_state value "universe_select".
+# A single widget key shared across pages does NOT work reliably here:
+# Streamlit resets a keyed widget to its `index` default when first
+# instantiated on a new page if the widget's parameters differ there
+# (the Ranker's options include an extra "All ~970 symbols" entry) --
+# verified live: select S&P 500 on Backtest, navigate to Ranker, and the
+# shared-key selectbox came back as Nifty 500. So instead each page has
+# its OWN widget key, synced FROM the shared value before instantiation
+# (sync_universe_widget) and writing BACK via on_change
+# (_save_universe_choice) whenever the user changes it.
+def sync_universe_widget(page_key: str, options) -> str:
+    """Set this page's Universe widget state from the shared selection
+    (resetting the shared value to Nifty 500 if this page's options don't
+    contain it, e.g. the Ranker's "All ~970 symbols" on the Backtest page).
+    Must be called BEFORE the selectbox is instantiated in this run."""
+    shared = st.session_state.get("universe_select", "Nifty 500")
+    if shared not in options:
+        shared = "Nifty 500"
+    st.session_state["universe_select"] = shared
+    st.session_state[page_key] = shared
+    return shared
+
+
+def _save_universe_choice(page_key: str) -> None:
+    """on_change callback: persist this page's widget value as the shared
+    selection, so other pages pick it up on their next sync."""
+    st.session_state["universe_select"] = st.session_state[page_key]

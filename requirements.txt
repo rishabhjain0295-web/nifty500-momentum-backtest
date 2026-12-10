@@ -4,6 +4,7 @@ numpy
 plotly
 yfinance
 requests
+lxml
 tqdm
 xlrd
 openpyxl

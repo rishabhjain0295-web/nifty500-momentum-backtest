@@ -1,5 +1,9 @@
 data/stocks/
+data/us_stocks/
+data/ca_stocks/
 data/hourly/
+data/us_hourly/
+data/ca_hourly/
 data/15min/
 data/30min/
 data/mutual_funds/

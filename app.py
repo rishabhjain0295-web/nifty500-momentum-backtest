@@ -7,7 +7,10 @@ Run with:
 Lets you customise the number of stocks held, the rebalancing period, and
 the trailing-return lookback period (plus skip period, min price filter,
 and whether to enforce point-in-time index membership), and see the
-resulting strategy performance vs. the Nifty 500 benchmark update live.
+resulting strategy performance vs. the benchmark update live -- the
+Nifty 500 by default, or the matched US index (S&P 500 for the S&P 500
+universe, NASDAQ-100 for NASDAQ-100, Nifty 100 for Nifty 100; every other
+universe keeps the Nifty 500 benchmark, as before).
 
 Rebalancing frequency is itself customizable -- Monthly (the original
 mode, hold 1-12 months, lookback 1-24 months) or Weekly (hold 1-6 weeks,
@@ -30,19 +33,30 @@ import streamlit as st
 from backtest_engine import (
     INDEX_DIR,
     MUTUAL_FUNDS,
-    NSE_UNIVERSES,
+    UNIVERSES,
     apply_execution_lag,
     apply_stoploss,
+    benchmark_file_for_universe,
+    benchmark_label_for_universe,
     build_trade_log,
+    drop_incomplete_periods,
     ensure_mutual_fund_data,
     ensure_stock_data,
+    currency_for_universe,
+    default_min_price_for_universe,
+    ensure_stock_data_for_universe,
+    is_ca_universe,
+    is_non_india_universe,
+    is_us_universe,
     perf_stats,
     run_backtest,
+    stocks_dir_for_universe,
     yearly_table,
 )
 import db_public
 from leverage_engine import apply_mtf_leverage
 from streamlit_cache import (
+    _save_universe_choice,
     cached_load_benchmark,
     cached_load_daily_prices,
     cached_load_gold,
@@ -50,10 +64,19 @@ from streamlit_cache import (
     cached_load_mutual_fund_nav,
     cached_load_prices,
     cached_load_universe_symbols,
+    sync_universe_widget,
 )
 from tax_cost_engine import CostParams, TaxParams, simulate_costs_and_taxes
 
-st.set_page_config(page_title="Nifty 500 Momentum Backtest", layout="wide")
+# Header/tab title reflect the selected universe (session_state is updated by
+# the Universe selectbox below -- keyed "universe_select", SHARED across the
+# Backtest / Stock Ranker / SIP pages so the last-selected universe carries
+# over when navigating -- so on the rerun that a universe change triggers,
+# this reads the new selection; first load defaults to Nifty 500).
+_universe_for_title = st.session_state.get("universe_select", "Nifty 500")
+if _universe_for_title not in UNIVERSES:
+    _universe_for_title = "Nifty 500"
+st.set_page_config(page_title=f"{_universe_for_title} Momentum Backtest", layout="wide")
 
 with st.spinner("Fetching price data (first run only)..."):
     ensure_stock_data()
@@ -68,7 +91,7 @@ def fmt_ratio(x: float) -> str:
     return "-" if pd.isna(x) else f"{x:.2f}"
 
 
-st.title("Nifty 500 Momentum Backtest")
+st.title(f"{_universe_for_title} Momentum Backtest")
 st.caption(
     "Cross-sectional momentum: rank stocks by trailing return, go long the top N "
     "equal-weighted, rebalance periodically."
@@ -76,26 +99,64 @@ st.caption(
 
 with st.sidebar:
     st.header("Universe")
-    universe_options = list(NSE_UNIVERSES.keys())
+    universe_options = list(UNIVERSES.keys())
+    # Shared selection across pages: sync this page's widget from the shared
+    # "universe_select" value (see _universe_for_title above and
+    # streamlit_cache.sync_universe_widget), write back on change.
+    sync_universe_widget("app_universe", universe_options)
     universe_label = st.selectbox(
-        "Universe", universe_options, index=universe_options.index("Nifty 500"),
-        help="Restricts stock selection to one NSE index's CURRENT constituents (a snapshot, "
+        "Universe", universe_options, index=universe_options.index("Nifty 500"), key="app_universe",
+        on_change=_save_universe_choice, args=("app_universe",),
+        help="Restricts stock selection to one index's CURRENT constituents (a snapshot, "
              "not point-in-time -- NSE doesn't publish historical inclusion/exclusion logs for "
-             "these indices the way it does for the Nifty 500). Nifty 500 uses the point-in-time "
-             "membership calendar below instead when that toggle is on, so picking it here "
-             "doesn't restrict anything further."
+             "these indices the way it does for the Nifty 500, and no equivalent free calendar "
+             "is used here for the US indices). Nifty 500 uses the point-in-time membership "
+             "calendar below instead when that toggle is on, so picking it here doesn't "
+             "restrict anything further. The US entries pair by size with the Indian ones "
+             "next to them: S&P 500 with Nifty 500 (broad ~500), NASDAQ-100 with Nifty 100 "
+             "(large 100) -- and the benchmark line below switches to match (S&P 500 / "
+             "NASDAQ-100 index respectively) when one of them is picked. Canada 500 sits "
+             "with the S&P 500 (Canada's broad-market match): it is the S&P/TSX Composite "
+             "(~220 names -- Canada has no 500-stock index) plus ~40 TSX-listed CAD-hedged "
+             "CDRs on US megacaps (NVDA, AAPL, MSFT, ...; listings from 2022), priced in CAD "
+             "and benchmarked to the TSX Composite. US CDRs (CAD Hedged) next to it is the "
+             "CDR-only pool (~40 names), benchmarked to XSP (S&P 500 hedged to CAD)."
     )
+    is_us = is_us_universe(universe_label)
+    is_ca = is_ca_universe(universe_label)
+    is_non_india = is_us or is_ca
+    stocks_dir = stocks_dir_for_universe(universe_label)
+    bench_file = benchmark_file_for_universe(universe_label)
+    bench_label = benchmark_label_for_universe(universe_label)
+    _ccy = currency_for_universe(universe_label)  # Rs (NSE) / USD (US) / CAD (Canada) for all money labels below
+    market_data_ok = True
+    if is_non_india:
+        _dl_script = "scripts/download_us_data.py" if is_us else "scripts/download_ca_data.py"
+        _dl_zip = "us_stocks.zip" if is_us else "ca_stocks.zip"
+        with st.spinner(f"Fetching {stocks_dir.name} price data (first run only)..."):
+            market_data_ok = ensure_stock_data_for_universe(universe_label)
+        if not market_data_ok:
+            st.warning(
+                f"Price data (data/{stocks_dir.name}/) isn't available on this deployment yet -- "
+                f"run `python {_dl_script}` and upload the resulting "
+                f"{_dl_zip} release asset (see README). Showing no results until then."
+            )
     allowed_symbols = cached_load_universe_symbols(universe_label) if universe_label != "Nifty 500" else None
     if allowed_symbols is not None:
         st.caption(
             f"Restricted to the current {len(allowed_symbols)} constituents of {universe_label}. "
-            "If this universe includes stocks outside the Nifty 500 (e.g. Microcap 250), turn "
-            "off 'Enforce point-in-time index membership' below, or they'll also need to have "
-            "been a Nifty 500 constituent at each rebalance date to be picked."
+            + (
+                f"Prices are in {currency_for_universe(universe_label)}, from data/{stocks_dir.name}/ -- "
+                "a separate dataset from the Indian stocks, loaded only for this universe."
+                if is_non_india else
+                "If this universe includes stocks outside the Nifty 500 (e.g. Microcap 250), turn "
+                "off 'Enforce point-in-time index membership' below, or they'll also need to have "
+                "been a Nifty 500 constituent at each rebalance date to be picked."
+            )
         )
 
     st.header("Strategy parameters")
-    n_stocks = st.slider("Number of stocks held", min_value=5, max_value=100, value=30, step=5)
+    n_stocks = st.slider("Number of stocks held", min_value=5, max_value=100, value=10, step=5)
 
     rebal_freq_label = st.radio(
         "Rebalancing frequency", ["Monthly", "Weekly"], index=0,
@@ -112,7 +173,7 @@ with st.sidebar:
         hold_months = st.slider("Rebalancing period (weeks)", min_value=1, max_value=6, value=1, step=1)
         lookback_months = st.slider(
             "Trailing return lookback (weeks)", min_value=4, max_value=104, value=52, step=1,
-            help="52 weeks is the weekly equivalent of the monthly mode's 12-month default."
+            help="52 weeks is roughly a 12-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
@@ -120,7 +181,7 @@ with st.sidebar:
         )
     else:
         hold_months = st.slider("Rebalancing period (months)", min_value=1, max_value=12, value=1, step=1)
-        lookback_months = st.slider("Trailing return lookback (months)", min_value=1, max_value=24, value=12, step=1)
+        lookback_months = st.slider("Trailing return lookback (months)", min_value=1, max_value=24, value=10, step=1)
         skip_months = st.slider(
             "Skip period (months)", min_value=0, max_value=3, value=1, step=1,
             help="Excludes the most recent N months from the lookback, to avoid short-term reversal effects."
@@ -205,7 +266,13 @@ with st.sidebar:
     use_regime_filter = False
     gold_entry_lookback = 150
     gold_exit_lookback = 55
-    if is_weekly:
+    if is_non_india:
+        st.caption(
+            "GOLDBEES defensive rotation isn't available for non-Indian universes -- it's an "
+            "India-specific rule (INR gold ETF vs the Nifty 500's trailing return), not a "
+            "generic US-stock-market regime filter."
+        )
+    elif is_weekly:
         st.caption(
             "GOLDBEES defensive rotation isn't available in weekly mode yet -- its 150/55 "
             "lookback windows are calibrated in months, and reinterpreting them as weeks would "
@@ -306,13 +373,22 @@ with st.sidebar:
 
     st.header("Universe & data")
     price_col = st.selectbox("Price field", ["Adj Close", "Close"], index=0)
-    min_price = st.number_input("Minimum price filter (Rs)", min_value=0.0, value=10.0, step=5.0)
+    min_price = st.number_input(
+        f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,
+        # Per-universe default: Rs 10 (NSE) / $1 (US & Canada) / $0 (CDRs,
+        # fractional units -- see backtest_engine.default_min_price_for_universe).
+        value=default_min_price_for_universe(universe_label), step=5.0,
+    )
     use_membership_filter = st.checkbox(
-        "Enforce point-in-time index membership", value=True,
+        "Enforce point-in-time index membership", value=True, disabled=is_non_india,
         help="If off, every stock ever downloaded is treated as always investable "
              "(survivorship-biased). If on, only stocks that were actually Nifty 500 "
-             "constituents as of each rebalance date are eligible."
+             "constituents as of each rebalance date are eligible. This calendar is "
+             "Nifty 500-only, so it's unavailable for non-Indian universes (they use a "
+             "current-constituents snapshot -- see the Universe selector above)."
     )
+    if is_non_india:
+        use_membership_filter = False
     log_scale = st.checkbox("Log scale equity curve", value=True)
 
     use_custom_start = st.checkbox(
@@ -349,14 +425,18 @@ with st.sidebar:
 
     st.header("MTF Leverage Overlay")
     use_leverage = st.checkbox(
-        "Enable MTF leverage overlay", value=False,
+        "Enable MTF leverage overlay", value=False, disabled=is_non_india,
         help="Optional, two-stage drawdown-triggered leverage: adds extra MTF (Margin Trading "
              "Facility) exposure after a bad month, and more after a second bad month soon "
              "after, on top of the strategy's own returns. Applied IN PLACE to the strategy's "
              "returns -- like the stoploss/T+1 execution overlays above, this changes the same "
              "'Momentum strategy' line everywhere (KPIs, equity curve, trade log), rather than "
-             "adding a separate comparison line. Toggle it on/off to compare with vs. without."
+             "adding a separate comparison line. Toggle it on/off to compare with vs. without. "
+             "MTF is an Indian broker product charged in Rs, so this overlay is unavailable "
+             "for non-Indian universes."
     )
+    if is_non_india:
+        use_leverage = False
     if use_leverage:
         lev_trigger1_pct = st.slider(
             "Leg 1 trigger: month return <= -X%", min_value=1.0, max_value=30.0, value=7.0, step=0.5,
@@ -401,11 +481,15 @@ with st.sidebar:
 
     st.header("Costs & taxes (India)")
     apply_costs_taxes = st.checkbox(
-        "Apply transaction costs & capital gains tax", value=False,
+        "Apply transaction costs & capital gains tax", value=False, disabled=is_non_india,
         help="Simulates STT, stamp duty, exchange charges, slippage, and STCG/LTCG tax "
              "(with loss carryforward) on every trade implied by the rebalances above. "
-             "Approximate -- not tax advice."
+             "Approximate -- not tax advice. These are Indian rules (Rs, STT, Indian "
+             "capital-gains rates), so this simulation is unavailable for non-Indian universes -- "
+             "those results here are gross, before any local transaction costs or taxes."
     )
+    if is_non_india:
+        apply_costs_taxes = False
     if apply_costs_taxes and use_stoploss:
         st.caption(
             "Note: this cost/tax simulation only sees rebalance-level entries/exits, not the "
@@ -414,7 +498,7 @@ with st.sidebar:
         )
     with st.expander("Cost & tax assumptions", expanded=False):
         capital_base = st.number_input(
-            "Capital base (Rs)", min_value=100_000.0, value=1_000_000.0, step=100_000.0,
+            f"Capital base ({_ccy})", min_value=100_000.0, value=1_000_000.0, step=100_000.0,
             help="Needed to convert % gains into absolute rupees for the LTCG exemption threshold."
         )
         slippage_pct = st.number_input("Slippage / market impact, one-way (%)", min_value=0.0, value=0.15, step=0.05)
@@ -425,7 +509,7 @@ with st.sidebar:
         gst_pct = st.number_input("GST on brokerage+exchange charges (%)", min_value=0.0, value=18.0, step=1.0)
         stcg_rate_pct = st.number_input("STCG rate, <12mo holding (%)", min_value=0.0, value=20.0, step=1.0)
         ltcg_rate_pct = st.number_input("LTCG rate, >=12mo holding (%)", min_value=0.0, value=12.5, step=0.5)
-        ltcg_exemption = st.number_input("LTCG exemption per year (Rs)", min_value=0.0, value=125_000.0, step=25_000.0)
+        ltcg_exemption = st.number_input(f"LTCG exemption per year ({_ccy})", min_value=0.0, value=125_000.0, step=25_000.0)
         cess_pct = st.number_input("Health & education cess on tax (%)", min_value=0.0, value=4.0, step=1.0)
 
     st.header("Saved Strategies")
@@ -527,19 +611,30 @@ if selected_strategy is not None:
                     st.error("Wrong owner key (or already deleted).")
     st.divider()
 
-monthly_prices = cached_load_prices(price_col, price_freq)
+if is_non_india and not market_data_ok:
+    # ensure_stock_data_for_universe() already warned in the sidebar -- without
+    # this market's price files there is nothing to backtest, and load_prices
+    # would just raise.
+    st.stop()
+
+monthly_prices = cached_load_prices(price_col, price_freq, stocks_dir)
+# Exclude the in-progress period (future calendar label, partial data) from
+# the whole backtest: KPIs, equity curve, yearly table, holdings and trades
+# then all end at the last COMPLETED period, consistently -- instead of only
+# the "Latest month" widget special-casing it (see drop_incomplete_periods).
+monthly_prices = drop_incomplete_periods(monthly_prices)
 
 membership = None
-if use_membership_filter:
+if use_membership_filter and not is_non_india:
     membership = cached_load_membership(
         tuple(monthly_prices.index.values), tuple(monthly_prices.columns)
     )
 
-bench_px = cached_load_benchmark(price_col, price_freq)
+bench_px = cached_load_benchmark(price_col, price_freq, bench_file)
 gold_px = cached_load_gold(price_col) if use_regime_filter else None
 
 daily_close, daily_open = (
-    cached_load_daily_prices(price_col) if (use_52w_high_filter or use_stoploss or use_execution_lag) else (None, None)
+    cached_load_daily_prices(price_col, stocks_dir) if (use_52w_high_filter or use_stoploss or use_execution_lag) else (None, None)
 )
 
 strat_rets, holdings_history = run_backtest(
@@ -660,7 +755,7 @@ if len(strat_rets) > 0:
         f"Strategy, {period_word} ending {last_period_date.date()}", fmt_pct(last_strat_ret),
         delta=fmt_pct(last_strat_ret - last_bench_ret) + " vs bench" if pd.notna(last_bench_ret) else None,
     )
-    lcol2.metric("Nifty 500 benchmark", fmt_pct(last_bench_ret))
+    lcol2.metric(f"{bench_label} benchmark", fmt_pct(last_bench_ret))
     if is_partial:
         st.caption(
             f"The current {period_word} is still in progress (not yet a complete rebalance "
@@ -674,7 +769,7 @@ if len(strat_rets) > 0:
     # hasn't finished yet" (exactly the bug the is_partial logic above
     # works around).
     try:
-        raw_bench = pd.read_csv(INDEX_DIR / "NIFTY500.csv", index_col=0, parse_dates=True)
+        raw_bench = pd.read_csv(INDEX_DIR / bench_file, index_col=0, parse_dates=True)
         data_as_of = raw_bench.index.max()
     except Exception:
         data_as_of = monthly_prices.index.max()
@@ -727,9 +822,9 @@ if post_tax_stats is not None:
         col.metric(f"{label} (post-tax)", fmt(pt_v), delta=delta)
 
     st.markdown(
-        f"**Total transaction cost paid:** Rs {cost_tax_result['total_cost_rs']:,.0f}  |  "
-        f"**Total tax paid:** Rs {cost_tax_result['total_tax_rs']:,.0f}  "
-        f"(on a Rs {capital_base:,.0f} capital base)  |  "
+        f"**Total transaction cost paid:** {_ccy} {cost_tax_result['total_cost_rs']:,.0f}  |  "
+        f"**Total tax paid:** {_ccy} {cost_tax_result['total_tax_rs']:,.0f}  "
+        f"(on a {_ccy} {capital_base:,.0f} capital base)  |  "
         f"**Closed trades:** {len(cost_tax_result['closed_trades'])} "
         f"({cost_tax_result['n_stcg_trades']} short-term, {cost_tax_result['n_ltcg_trades']} long-term)"
     )
@@ -746,12 +841,12 @@ else:
 
     st.subheader("Investment value")
     start_capital = st.number_input(
-        "Starting capital (Rs)", min_value=1_000.0, value=100_000.0, step=10_000.0,
+        f"Starting capital ({_ccy})", min_value=1_000.0, value=100_000.0, step=10_000.0,
         help="What this becomes today, compounding at the strategy's own gross returns shown below."
     )
     final_value = start_capital * strat_cum.iloc[-1]
     st.metric(
-        f"Value today (invested {strat_cum.index[0].date()})", f"Rs {final_value:,.0f}",
+        f"Value today (invested {strat_cum.index[0].date()})", f"{_ccy} {final_value:,.0f}",
         delta=fmt_pct(strat_cum.iloc[-1] - 1) + " total return",
     )
 
@@ -768,13 +863,13 @@ else:
             x=cost_tax_result["nav_net"].index, y=cost_tax_result["nav_net"].values,
             name="Post-cost & tax", line=dict(width=2, dash="dot"),
         ))
-    fig.add_trace(go.Scatter(x=bench_cum.index, y=bench_cum.values, name="Nifty 500", line=dict(width=2)))
+    fig.add_trace(go.Scatter(x=bench_cum.index, y=bench_cum.values, name=bench_label, line=dict(width=2)))
     if fund_rets is not None:
         fund_cum = (1 + fund_rets).cumprod()
         fig.add_trace(go.Scatter(x=fund_cum.index, y=fund_cum.values, name=compare_fund, line=dict(width=2, dash="dashdot")))
     fig.update_layout(
         yaxis_type="log" if log_scale else "linear",
-        yaxis_title="Growth of Rs 1",
+        yaxis_title=f"Growth of {_ccy} 1",
         legend=dict(orientation="h", yanchor="bottom", y=1.02),
         margin=dict(t=30, l=10, r=10, b=10),
         height=450,
@@ -786,7 +881,7 @@ else:
     bench_dd = bench_cum / bench_cum.cummax() - 1
     fig_dd = go.Figure()
     fig_dd.add_trace(go.Scatter(x=dd.index, y=dd.values, name="Momentum strategy", fill="tozeroy"))
-    fig_dd.add_trace(go.Scatter(x=bench_dd.index, y=bench_dd.values, name="Nifty 500", line=dict(dash="dot")))
+    fig_dd.add_trace(go.Scatter(x=bench_dd.index, y=bench_dd.values, name=bench_label, line=dict(dash="dot")))
     if fund_rets is not None:
         fund_dd = fund_cum / fund_cum.cummax() - 1
         fig_dd.add_trace(go.Scatter(x=fund_dd.index, y=fund_dd.values, name=compare_fund, line=dict(dash="dashdot")))
@@ -808,7 +903,7 @@ else:
 
     fig_yr = go.Figure()
     fig_yr.add_trace(go.Bar(x=yt.index, y=yt["strategy_return"], name="Momentum strategy"))
-    fig_yr.add_trace(go.Bar(x=yt.index, y=yt["benchmark_return"], name="Nifty 500"))
+    fig_yr.add_trace(go.Bar(x=yt.index, y=yt["benchmark_return"], name=bench_label))
     fig_yr.update_layout(
         barmode="group",
         yaxis_title="Calendar-year return",
@@ -822,7 +917,7 @@ else:
 
     fig_yr_dd = go.Figure()
     fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["strategy_max_drawdown"], name="Momentum strategy"))
-    fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["benchmark_max_drawdown"], name="Nifty 500"))
+    fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["benchmark_max_drawdown"], name=bench_label))
     fig_yr_dd.update_layout(
         barmode="group",
         yaxis_title="Max drawdown during year",
@@ -863,7 +958,7 @@ else:
             total_interest_rs = leverage_result["interest_series"].sum() * capital_base
             st.caption(
                 f"{leverage_result['n_tranches']} tranche(s) triggered over the backtest period. "
-                f"Total interest paid: Rs {total_interest_rs:,.0f} (on a Rs {capital_base:,.0f} capital base)."
+                f"Total interest paid: {_ccy} {total_interest_rs:,.0f} (on a {_ccy} {capital_base:,.0f} capital base)."
             )
             if leverage_result["events"]:
                 ev_df = pd.DataFrame(leverage_result["events"])
@@ -885,7 +980,13 @@ else:
         "Every entry/exit the strategy took, reconstructed as discrete buy/sell orders "
         "(qty sized at 1/N of portfolio value on entry, held until exit). Independent of "
         "the cost/tax settings above -- this is a plain summary of strategy activity. "
-        "Still-open positions at the end of the backtest are marked unrealized."
+        "Still-open positions at the end of the backtest are marked unrealized. "
+        "Entry/exit dates are the ACTUAL last trading day of each rebalance period "
+        "(not the calendar period-end label, which can fall on a weekend or -- for the "
+        "current in-progress period -- in the future), and open positions are those "
+        "after the last COMPLETED rebalance: the in-progress period's rebalance hasn't "
+        "happened yet, so its intended entries/exits are not shown as trades. Entries/"
+        "exits are at rebalance-period closes, before any T+1-execution/stoploss overlay."
     )
     if use_stoploss:
         st.warning(
@@ -896,10 +997,24 @@ else:
             "trade log's P&L for a period spanning a stop-out just won't match it."
         )
     trade_log_capital = st.number_input(
-        "Portfolio size for quantity sizing (Rs)", min_value=100_000.0, value=1_000_000.0,
+        f"Portfolio size for quantity sizing ({_ccy})", min_value=100_000.0, value=1_000_000.0,
         step=100_000.0, key="trade_log_capital",
     )
-    trade_log = build_trade_log(monthly_prices, strat_rets, holdings_history, n_stocks, trade_log_capital)
+    # Only COMPLETED rebalances count as trades / current positions: the final
+    # resample bucket is the in-progress period, labelled with its future
+    # calendar period-end (e.g. 2026-12-31 while data runs to Dec-04) -- its
+    # "rebalance" hasn't happened yet. Trading dates map each period label to
+    # the actual last trading day the prices printed on (see build_trade_log).
+    today_ts = pd.Timestamp.today().normalize()
+    complete_holdings = [(d, h) for d, h in holdings_history if d <= today_ts] or holdings_history
+    trade_trading_dates = (
+        daily_close.index if daily_close is not None
+        else cached_load_daily_prices(price_col, stocks_dir)[0].index
+    )
+    trade_log = build_trade_log(
+        monthly_prices, strat_rets, complete_holdings, n_stocks, trade_log_capital,
+        trading_dates=trade_trading_dates,
+    )
     if trade_log.empty:
         st.caption("No trades yet with these parameters.")
     else:
@@ -908,13 +1023,21 @@ else:
         realized_pnl = trade_log.loc[trade_log["status"] == "closed", "pnl_rs"].sum()
         unrealized_pnl = trade_log.loc[trade_log["status"] == "open", "pnl_rs"].sum()
         st.markdown(
-            f"**{n_closed} closed** trades (realized P&L: Rs {realized_pnl:,.0f})  |  "
-            f"**{n_open} open** positions (unrealized P&L: Rs {unrealized_pnl:,.0f})"
+            f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
+            f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
+        )
+        # Open positions (after the latest completed rebalance) first, newest
+        # entry first within each group -- otherwise long-held survivors with
+        # old entry dates sort far below the recent entrants.
+        display_log = (
+            trade_log.assign(_is_open=trade_log["status"] == "open")
+            .sort_values(["_is_open", "entry_date"], ascending=[False, False])
+            .drop(columns="_is_open")
         )
         st.dataframe(
-            trade_log.sort_values("entry_date", ascending=False).style.format({
+            display_log.style.format({
                 "entry_price": "{:.2f}", "exit_price": "{:.2f}", "qty": "{:.1f}",
-                "pnl_rs": "Rs {:,.0f}", "pnl_pct": "{:.2%}",
+                "pnl_rs": f"{_ccy} {{:,.0f}}", "pnl_pct": "{:.2%}",
             }),
             hide_index=True, height=400,
         )
@@ -936,7 +1059,7 @@ else:
                             "rupee_gain", "gain_pct_of_capital"]]
                     .sort_values("exit_date")
                     .style.format({
-                        "rupee_gain": "Rs {:,.0f}",
+                        "rupee_gain": f"{_ccy} {{:,.0f}}",
                         "gain_pct_of_capital": "{:.2%}",
                         "hold_months": "{:.1f}",
                     }),
@@ -948,21 +1071,27 @@ else:
                     file_name="momentum_backtest_trades.csv",
                     mime="text/csv",
                 )
-            st.caption("Tax paid by financial year-end (Rs):")
+            st.caption(f"Tax paid by financial year-end ({_ccy}):")
             tax_by_year = cost_tax_result["tax_paid"][cost_tax_result["tax_paid"] > 0]
             if not tax_by_year.empty:
-                st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format("Rs {:,.0f}"), height=200)
+                st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format(f"{_ccy} {{:,.0f}}"), height=200)
 
     col_a, col_b = st.columns([1, 1])
     with col_a:
         st.subheader("Current holdings")
-        if holdings_history:
-            last_date, last_holdings = holdings_history[-1]
+        if complete_holdings:
+            # Same completed-rebalance set as the All Trades log above (defined
+            # there): holdings after the last completed rebalance, dated by the
+            # actual last trading day of that period -- not the future-dated
+            # in-progress period's intended holdings.
+            last_date, last_holdings = complete_holdings[-1]
+            _past = trade_trading_dates[trade_trading_dates <= last_date]
+            actual_last = _past.max() if len(_past) else last_date
             if last_holdings == ["GOLD"]:
-                st.caption(f"As of {last_date.date()}")
+                st.caption(f"As of {actual_last.date()} (last completed rebalance)")
                 st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
             else:
-                st.caption(f"As of {last_date.date()} ({len(last_holdings)} stocks, equal-weighted)")
+                st.caption(f"As of {actual_last.date()} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
                 st.dataframe(pd.DataFrame({"Symbol": last_holdings}), hide_index=True, height=300)
         else:
             st.caption("No rebalance has occurred yet with these parameters.")
@@ -970,11 +1099,13 @@ else:
     with col_b:
         st.subheader("Data coverage")
         st.write(f"**Stocks loaded:** {monthly_prices.shape[1]}")
-        st.write(f"**Date range:** {monthly_prices.index.min().date()} to {monthly_prices.index.max().date()}")
+        # End date is the actual last trading day in the daily data, not the
+        # final resample label (which can be a weekend/holiday month-end).
+        st.write(f"**Date range:** {monthly_prices.index.min().date()} to {trade_trading_dates.max().date()} (last trading day)")
         if membership is not None:
             avg_eligible = membership.sum(axis=1).replace(0, np.nan).mean()
             st.write(f"**Avg. eligible stocks/{period_word} (point-in-time):** {avg_eligible:.0f}")
-        st.write(f"**Rebalances:** {len(holdings_history)}")
+        st.write(f"**Rebalances:** {len(complete_holdings)}")
 
     with st.expander(f"{period_word.capitalize()}ly returns (strategy vs benchmark)"):
         out = pd.DataFrame({"strategy_return": strat_rets, "benchmark_return": bench_rets})

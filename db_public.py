@@ -33,6 +33,8 @@ scripts/update_saved_strategies.py (delete-then-reinsert, not an
 incremental diff) -- simpler and self-healing, since each week's run
 recomputes everything fresh from that week's refreshed price data.
 """
+from __future__ import annotations
+
 import os
 import secrets
 from contextlib import contextmanager

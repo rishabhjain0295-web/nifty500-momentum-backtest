@@ -103,6 +103,39 @@ EQUITY_LEGS = {
         "note": "Only tradable broad Nifty 500 ETF found is Motilal Oswal's MONIFTY500, which "
                 "only started trading 2023-09-29. Backtest is necessarily short (~3 years).",
     },
+    # US/Canada legs (added with the US/Canada universes): the EMA criteria
+    # use each leg's own spot index (currency-invariant percentages), but
+    # criterion 3 compares the leg ETF's return against GOLDBEES (INR gold)
+    # -- for SP500 (USD) / SP500H & TSX (CAD) legs that RS vote mixes
+    # currencies. The page warns about this; treat that vote cautiously.
+    "SP500": {
+        "label": "S&P 500 (SPY)",
+        "spot_file": "SP500.csv",
+        "etf_symbol": "SPY",
+        "spot_start": "1998-01-02",
+        "etf_start": "1998-01-02",
+        "note": "SPY (USD, unhedged) vs its ^GSPC spot. RS vote compares USD returns "
+                "against INR GOLDBEES returns -- cross-currency, interpret cautiously.",
+    },
+    "SP500H": {
+        "label": "S&P 500 CAD Hedged (XSP)",
+        "spot_file": "SP500H.csv",
+        "etf_symbol": "XSP",
+        "spot_start": "2002-04-15",
+        "etf_start": "2002-04-15",
+        "note": "XSP (iShares S&P 500 CAD-Hedged) vs its own hedged index level "
+                "(data/index/SP500H.csv, downloaded from XSP.TO itself). RS vote "
+                "compares CAD-hedged returns against INR GOLDBEES -- cross-currency.",
+    },
+    "TSX": {
+        "label": "S&P/TSX Composite (XIU)",
+        "spot_file": "TSX.csv",
+        "etf_symbol": "XIU",
+        "spot_start": "1998-01-02",
+        "etf_start": "1999-10-04",
+        "note": "XIU (iShares TSX 60) vs the S&P/TSX Composite spot. RS vote compares "
+                "CAD returns against INR GOLDBEES -- cross-currency, interpret cautiously.",
+    },
 }
 DEFAULT_EQUITY_LEG = "NIFTY50"
 

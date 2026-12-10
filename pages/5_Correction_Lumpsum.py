@@ -60,9 +60,13 @@ with st.sidebar:
         selected = [selected_one]
     price_col = st.selectbox("Price field", ["Close", "Adj Close"], index=0)
     st.caption(
-        "Nifty 50 / 500 / Midcap 150 / Smallcap 250 use NSE's index price series (not directly "
-        "investable, used for its longer/cleaner history). Nifty Midcap 150 only has data from "
-        "2019; the others go back to 2008-2009."
+        "Nifty 50 / 100 / 500 / Midcap 150 / Smallcap 250 use NSE's index price series (not "
+        "directly investable, used for its longer/cleaner history); S&P 500 (the US broad-500 "
+        "match for Nifty 500) and NASDAQ-100 (the US large-100 match for Nifty 100) use the "
+        "Yahoo ^GSPC / ^NDX index levels in USD; S&P/TSX Composite (Canada 500's benchmark) "
+        "uses Yahoo ^GSPTSE in CAD -- returns are unitless, so the Rs lumpsum "
+        "amounts below work the same way. Nifty Midcap 150 only has data from 2019; the "
+        "others go back to 2008-2009 or earlier."
     )
 
     st.header("Correction trigger")

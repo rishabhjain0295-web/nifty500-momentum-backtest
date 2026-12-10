@@ -27,6 +27,16 @@ jobs:
       - name: Bootstrap existing stock data (data/stocks/ isn't in git)
         run: python -c "from backtest_engine import ensure_stock_data; ensure_stock_data()"
 
+      - name: Bootstrap existing US stock data (data/us_stocks/ isn't in git either)
+        # ensure_us_stock_data never raises: on the very first run (no
+        # us_stocks.zip asset yet) this is a no-op and refresh_weekly_data.py
+        # falls back to download_us_data.py's full download, then uploads
+        # us_stocks.zip itself.
+        run: python -c "from backtest_engine import ensure_us_stock_data; ensure_us_stock_data()"
+
+      - name: Bootstrap existing CA stock data (data/ca_stocks/ isn't in git either)
+        run: python -c "from backtest_engine import ensure_ca_stock_data; ensure_ca_stock_data()"
+
       - name: Configure git identity for the data/universes + F&O list commit
         run: |
           git config user.name "github-actions[bot]"

@@ -44,14 +44,23 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from backtest_engine import (
-    NSE_UNIVERSES,
+    UNIVERSES,
+    currency_for_universe,
+    default_min_price_for_universe,
+    drop_incomplete_periods,
     ensure_15min_data,
     ensure_30min_data,
-    ensure_hourly_data,
+    ensure_hourly_data_for_universe,
     ensure_stock_data,
+    ensure_stock_data_for_universe,
+    hourly_dir_for_universe,
+    is_ca_universe,
+    is_us_universe,
+    stocks_dir_for_universe,
 )
 from leverage_engine import apply_mtf_leverage
 from streamlit_cache import (
+    _save_universe_choice,
     cached_load_2h_ohlc,
     cached_load_15min_full_ohlc,
     cached_load_30min_upstox_full_ohlc,
@@ -64,6 +73,7 @@ from streamlit_cache import (
     cached_load_membership,
     cached_load_prices,
     cached_load_universe_symbols,
+    sync_universe_widget,
 )
 from swing_engine import (
     run_ema_crossover_backtest,
@@ -73,12 +83,15 @@ from swing_engine import (
     run_swing_backtest,
 )
 
-st.set_page_config(page_title="Nifty 500 Swing Trading", layout="wide")
+_universe_for_title = st.session_state.get("universe_select", "Nifty 500")
+if _universe_for_title not in UNIVERSES:
+    _universe_for_title = "Nifty 500"
+st.set_page_config(page_title=f"{_universe_for_title} Swing Trading", layout="wide")
 
 with st.spinner("Fetching price data (first run only)..."):
     ensure_stock_data()
 
-st.title("Swing Trading")
+st.title(f"{_universe_for_title} Swing Trading")
 st.caption(
     "Trades individual breakouts within the top-N momentum universe, instead of holding the "
     "whole basket and rebalancing monthly. A stock's momentum rank only gates NEW entries -- "
@@ -109,14 +122,47 @@ with st.sidebar:
     is_orb_short = is_orb and orb_direction == "short"
 
     st.header("Universe")
-    universe_options = list(NSE_UNIVERSES.keys())
+    universe_options = list(UNIVERSES.keys())
+    # Shared selection with Backtest/Ranker/SIP (see app.py): last-selected
+    # universe carries over when navigating, in both directions.
+    sync_universe_widget("swing_universe", universe_options)
     universe_label = st.selectbox(
-        "Universe", universe_options, index=universe_options.index("Nifty 500"),
-        help="Restricts the momentum-ranking pool to one NSE index's CURRENT constituents (a "
+        "Universe", universe_options, index=universe_options.index("Nifty 500"), key="swing_universe",
+        on_change=_save_universe_choice, args=("swing_universe",),
+        help="Restricts the momentum-ranking pool to one index's CURRENT constituents (a "
              "snapshot, not point-in-time -- NSE doesn't publish historical inclusion/exclusion "
-             "logs for these indices the way it does for the Nifty 500). For short-direction "
-             "strategies this is intersected with the F&O list below, never replacing it."
+             "logs for these indices the way it does for the Nifty 500). US/Canada universes "
+             "use that market's daily + Yahoo hourly bars. India-only by design: the "
+             "short-direction strategies (NSE F&O futures list), the Upstox-sourced "
+             "30-min/hourly-resampled timeframes (Upstox token, IST sessions), and the "
+             "15-min timeframe (India hourly download set) -- those options are hidden "
+             "for non-Indian universes below."
     )
+    is_us = is_us_universe(universe_label)
+    is_ca = is_ca_universe(universe_label)
+    is_non_india = is_us or is_ca
+    stocks_dir = stocks_dir_for_universe(universe_label)
+    hourly_dir = hourly_dir_for_universe(universe_label)
+    _ccy = currency_for_universe(universe_label)
+    market_data_ok = True
+    if is_non_india:
+        _dl_script = "scripts/download_us_data.py" if is_us else "scripts/download_ca_data.py"
+        with st.spinner(f"Fetching {stocks_dir.name} price data (first run only)..."):
+            market_data_ok = ensure_stock_data_for_universe(universe_label)
+        if not market_data_ok:
+            st.warning(
+                f"Price data (data/{stocks_dir.name}/) isn't available on this deployment yet -- "
+                f"run `python {_dl_script}` (see README)."
+            )
+    if is_non_india and (is_short or is_orb_short):
+        st.warning(
+            "Short-direction strategies (Short Momentum / ORB-short) are India-only in this "
+            "app: they rank the weakest momentum names intersected with NSE's F&O futures "
+            "list, because shorting individual equities isn't viable in the Indian cash "
+            "market. Pick Breakout, EMA crossover, ORB-long or RSI Reversal for US/Canada "
+            "universes."
+        )
+        st.stop()
     universe_allowed_symbols = (
         cached_load_universe_symbols(universe_label) if universe_label != "Nifty 500" else None
     )
@@ -139,8 +185,16 @@ with st.sidebar:
         help="Excludes the most recent N months from the ranking lookback."
     )
     price_col = st.selectbox("Price field for ranking", ["Adj Close", "Close"], index=0)
-    min_price = st.number_input("Minimum price filter (Rs)", min_value=0.0, value=10.0, step=5.0)
-    use_membership_filter = st.checkbox("Enforce point-in-time index membership", value=True)
+    min_price = st.number_input(
+        f"Minimum price filter ({_ccy})", min_value=0.0,
+        value=default_min_price_for_universe(universe_label), step=5.0,  # Rs10 IN / $1 US+CA / $0 CDRs (see app.py)
+    )
+    use_membership_filter = st.checkbox(
+        "Enforce point-in-time index membership", value=True, disabled=is_non_india,
+        help="Nifty 500-only calendar -- unavailable for non-Indian universes.",
+    )
+    if is_non_india:
+        use_membership_filter = False
     if is_short or is_orb_short:
         st.caption(
             "Also restricted to currently F&O-eligible stocks (~208 names) -- shorting "
@@ -227,7 +281,9 @@ with st.sidebar:
     elif is_orb:
         st.header("Opening Range Breakout")
         orb_timeframe = st.radio(
-            "Timeframe", ["Hourly (Yahoo, ~2-3 years)", "Hourly (Upstox, ~4.5 years)"], index=0,
+            "Timeframe",
+            ["Hourly (Yahoo, ~2-3 years)"] + ([] if is_non_india else ["Hourly (Upstox, ~4.5 years)"]),
+            index=0,
         )
         range_minutes = st.slider(
             "Opening range (minutes)", min_value=60, max_value=180, value=60, step=60,
@@ -301,7 +357,8 @@ with st.sidebar:
         st.header("EMA crossover")
         timeframe = st.radio(
             "Timeframe",
-            ["Daily (full history)", "Hourly (Yahoo, ~2-3 years)", "Hourly (Upstox, ~4.5 years)"],
+            ["Daily (full history)", "Hourly (Yahoo, ~2-3 years)"]
+            + ([] if is_non_india else ["Hourly (Upstox, ~4.5 years)"]),
             index=0,
         )
         if timeframe.startswith("Hourly (Yahoo"):
@@ -342,8 +399,10 @@ with st.sidebar:
     elif is_rsi:
         st.header("RSI Oversold Reversal")
         timeframe = st.radio(
-            "Timeframe", ["15 Min (~60 days only)", "30 Min (Upstox, ~4.5 years)", "1 Hour (~2-3 years)"],
-            index=2,
+            "Timeframe",
+            ["1 Hour (~2-3 years)"] if is_non_india
+            else ["15 Min (~60 days only)", "30 Min (Upstox, ~4.5 years)", "1 Hour (~2-3 years)"],
+            index=0 if is_non_india else 2,
         )
         if timeframe.startswith("15 Min"):
             st.caption(
@@ -439,7 +498,7 @@ with st.sidebar:
     st.header("Risk & money management")
     if is_short:
         capital_base = st.number_input(
-            "Starting capital (Rs)", min_value=100_000.0, value=2_000_000.0, step=100_000.0
+            f"Starting capital ({_ccy})", min_value=100_000.0, value=2_000_000.0, step=100_000.0
         )
         max_entries = st.slider(
             "Max concurrent short positions", min_value=1, max_value=30, value=10, step=1,
@@ -449,7 +508,7 @@ with st.sidebar:
         )
         risk_pct, max_position_pct = 1.0, 20.0  # unused by the short engine; kept defined for downstream code
     elif is_orb:
-        capital_base = st.number_input("Starting capital (Rs)", min_value=100_000.0, value=1_000_000.0, step=100_000.0)
+        capital_base = st.number_input(f"Starting capital ({_ccy})", min_value=100_000.0, value=1_000_000.0, step=100_000.0)
         position_pct = st.slider(
             "Position size (% of capital per stock)", min_value=1.0, max_value=100.0, value=5.0, step=0.5,
             help="A FIXED % of capital allocated to every entry (not risk-based). Every re-entry "
@@ -459,7 +518,7 @@ with st.sidebar:
         )
         risk_pct, max_position_pct, risk_reward_ratio, max_entries = 1.0, 20.0, 2.0, 10  # unused, kept defined
     else:
-        capital_base = st.number_input("Starting capital (Rs)", min_value=100_000.0, value=1_000_000.0, step=100_000.0)
+        capital_base = st.number_input(f"Starting capital ({_ccy})", min_value=100_000.0, value=1_000_000.0, step=100_000.0)
         risk_pct = st.slider(
             "Risk per trade (% of capital)", min_value=0.1, max_value=5.0, value=1.0, step=0.1,
             help="Position size is set so a stop-out loses exactly this % of starting capital -- "
@@ -500,7 +559,7 @@ with st.sidebar:
 
     st.header("MTF Leverage Overlay")
     use_leverage = st.checkbox(
-        "Enable MTF leverage overlay", value=False,
+        "Enable MTF leverage overlay", value=False, disabled=is_non_india,  # MTF is India-only (see app.py)
         help="Optional, two-stage drawdown-triggered leverage (same engine as the Backtest page): "
              "adds extra MTF (Margin Trading Facility) exposure after a bad month, and more after "
              "a second bad month soon after. Its trigger/hold logic is inherently MONTHLY (a "
@@ -509,6 +568,8 @@ with st.sidebar:
              "instead, shown as a separate comparison below the main results, not applied to the "
              "granular trade log or equity chart above."
     )
+    if is_non_india:
+        use_leverage = False
     if use_leverage:
         lev_trigger1_pct = st.slider(
             "Leg 1 trigger: month return <= -X%", min_value=1.0, max_value=30.0, value=7.0, step=0.5,
@@ -551,18 +612,21 @@ with st.sidebar:
                  "regardless of that month's P&L."
         )
 
-monthly_prices = cached_load_prices(price_col)
+if is_non_india and not market_data_ok:
+    st.stop()
+
+monthly_prices = drop_incomplete_periods(cached_load_prices(price_col, stocks_dir=stocks_dir))
 membership = None
-if use_membership_filter:
+if use_membership_filter and not is_non_india:
     membership = cached_load_membership(tuple(monthly_prices.index.values), tuple(monthly_prices.columns))
 
 if is_orb:
     fno_symbols = cached_load_fno_symbols() if orb_direction == "short" else None
     if orb_timeframe.startswith("Hourly (Yahoo"):
         with st.spinner("Fetching hourly price data (first run only)..."):
-            ensure_hourly_data()
+            ensure_hourly_data_for_universe(universe_label)
         with st.spinner(f"Running ORB {orb_direction} backtest (hourly bars, ~2-3 year window)..."):
-            bar_open, bar_high, bar_low, bar_close = cached_load_hourly_full_ohlc()
+            bar_open, bar_high, bar_low, bar_close = cached_load_hourly_full_ohlc(hourly_dir)
     else:
         with st.spinner("Fetching 30-minute price data (first run only)..."):
             ensure_30min_data()
@@ -578,10 +642,10 @@ if is_orb:
 elif is_short:
     fno_symbols = cached_load_fno_symbols()
     with st.spinner("Fetching hourly price data (first run only)..."):
-        ensure_hourly_data()
+        ensure_hourly_data_for_universe(universe_label)
     if timeframe.startswith("2-Hourly"):
         with st.spinner("Running Short Momentum backtest (2-hourly bars, ~2-3 year window)..."):
-            bar_open, bar_close = cached_load_2h_ohlc()
+            bar_open, bar_close = cached_load_2h_ohlc(hourly_dir)
             result = run_short_ema_crossover_backtest(
                 monthly_prices, membership, bar_open, bar_close, fno_symbols,
                 lookback_months, skip_months, n_stocks, min_price,
@@ -591,7 +655,7 @@ elif is_short:
             )
     else:
         with st.spinner("Running Short Momentum backtest (hourly bars, ~2-3 year window)..."):
-            bar_open, bar_close = cached_load_hourly_ohlc()
+            bar_open, bar_close = cached_load_hourly_ohlc(hourly_dir)
             result = run_short_ema_crossover_backtest(
                 monthly_prices, membership, bar_open, bar_close, fno_symbols,
                 lookback_months, skip_months, n_stocks, min_price,
@@ -602,9 +666,9 @@ elif is_short:
 elif is_ema:
     if timeframe.startswith("Hourly (Yahoo"):
         with st.spinner("Fetching hourly price data (first run only)..."):
-            ensure_hourly_data()
+            ensure_hourly_data_for_universe(universe_label)
         with st.spinner("Running EMA crossover backtest (hourly bars, ~2-3 year window)..."):
-            bar_open, bar_close = cached_load_hourly_ohlc()
+            bar_open, bar_close = cached_load_hourly_ohlc(hourly_dir)
             result = run_ema_crossover_backtest(
                 monthly_prices, membership, bar_open, bar_close,
                 lookback_months, skip_months, n_stocks, min_price,
@@ -626,7 +690,7 @@ elif is_ema:
             )
     else:
         with st.spinner("Running EMA crossover backtest (daily bars, full history)..."):
-            daily_open, daily_high, daily_low, daily_close = cached_load_daily_ohlc()
+            daily_open, daily_high, daily_low, daily_close = cached_load_daily_ohlc(stocks_dir)
             result = run_ema_crossover_backtest(
                 monthly_prices, membership, daily_open, daily_close,
                 lookback_months, skip_months, n_stocks, min_price,
@@ -647,9 +711,9 @@ elif is_rsi:
             bar_open, bar_high, bar_low, bar_close = cached_load_30min_upstox_full_ohlc()
     else:
         with st.spinner("Fetching hourly price data (first run only)..."):
-            ensure_hourly_data()
+            ensure_hourly_data_for_universe(universe_label)
         with st.spinner("Running RSI Reversal backtest (hourly bars, ~2-3 year window)..."):
-            bar_open, bar_high, bar_low, bar_close = cached_load_hourly_full_ohlc()
+            bar_open, bar_high, bar_low, bar_close = cached_load_hourly_full_ohlc(hourly_dir)
     result = run_rsi_reversal_backtest(
         monthly_prices, membership, bar_open, bar_high, bar_low, bar_close,
         lookback_months, skip_months, n_stocks, min_price,
@@ -658,7 +722,7 @@ elif is_rsi:
         capital_mode=capital_mode, compound_step_pct=compound_step_pct,
     )
 else:
-    daily_open, daily_high, daily_low, daily_close = cached_load_daily_ohlc()
+    daily_open, daily_high, daily_low, daily_close = cached_load_daily_ohlc(stocks_dir)
     with st.spinner("Running swing backtest (daily scan across the full history)..."):
         result = run_swing_backtest(
             monthly_prices, membership, daily_open, daily_high, daily_low, daily_close,
@@ -690,7 +754,7 @@ if capital_mode == "compounding_steps" and not equity.empty:
     st.info(
         f"Position sizing compounded in **{compound_step_pct:.0f}% steps** -- capital used for "
         f"new positions stepped up {n_steps} time(s) over the backtest, from "
-        f"Rs {capital_base:,.0f} to Rs {sc:,.0f}. Only ratchets up, never back down on a drawdown."
+        f"{_ccy} {capital_base:,.0f} to {_ccy} {sc:,.0f}. Only ratchets up, never back down on a drawdown."
     )
 
 if trades.empty or equity.empty:
@@ -718,7 +782,7 @@ if use_leverage:
 
 
 def fmt_rs(x: float) -> str:
-    return f"Rs {x:,.0f}"
+    return f"{_ccy} {x:,.0f}"
 
 
 def fmt_pct(x: float) -> str:
@@ -787,7 +851,7 @@ fig = go.Figure()
 fig.add_trace(go.Scatter(x=equity.index, y=equity.values, name="Equity"))
 fig.add_hline(y=capital_base, line_dash="dot", line_color="gray", annotation_text="starting capital")
 fig.update_layout(
-    yaxis_title="Portfolio value (Rs)",
+    yaxis_title=f"Portfolio value ({_ccy})",
     margin=dict(t=30, l=10, r=10, b=10), height=400,
 )
 st.plotly_chart(fig, width="stretch")
@@ -839,7 +903,7 @@ if leverage_result is not None:
 
         st.caption(
             f"{leverage_result['n_tranches']} tranche(s) triggered. "
-            f"Total interest paid: Rs {total_interest_rs:,.0f} (on a Rs {capital_base:,.0f} capital base)."
+            f"Total interest paid: {_ccy} {total_interest_rs:,.0f} (on a {_ccy} {capital_base:,.0f} capital base)."
         )
         lev_cols = st.columns(4)
         lev_cols[0].metric("CAGR (monthly, unleveraged)", fmt_pct(unlev_cagr))
@@ -853,7 +917,7 @@ if leverage_result is not None:
         ))
         fig_lev.add_trace(go.Scatter(x=leveraged_equity.index, y=leveraged_equity.values, name="Leveraged (monthly)"))
         fig_lev.update_layout(
-            yaxis_title="Portfolio value (Rs)", margin=dict(t=30, l=10, r=10, b=10), height=350,
+            yaxis_title=f"Portfolio value ({_ccy})", margin=dict(t=30, l=10, r=10, b=10), height=350,
         )
         st.plotly_chart(fig_lev, width="stretch")
 
@@ -902,8 +966,8 @@ with st.expander("Trade log"):
                       "pnl_rs", "pnl_pct", "r_multiple", "hold_days", "status"]
     fmt_map = {
         "entry_price": "{:.2f}", "stop_price": "{:.2f}",
-        "exit_price": "{:.2f}", "qty": "{:.1f}", "risked_rs": "Rs {:,.0f}",
-        "pnl_rs": "Rs {:,.0f}", "pnl_pct": "{:.2%}", "r_multiple": "{:.2f}",
+        "exit_price": "{:.2f}", "qty": "{:.1f}", "risked_rs": f"{_ccy} {{:,.0f}}",
+        "pnl_rs": f"{_ccy} {{:,.0f}}", "pnl_pct": "{:.2%}", "r_multiple": "{:.2f}",
     }
     if has_target:
         fmt_map["target_price"] = "{:.2f}"

@@ -23,6 +23,11 @@ ETFS = {
     "MIDCAPBEES": "MID150BEES.NS",  # Nippon renamed MIDCAPBEES -> MID150BEES (Nifty Midcap 150)
     "GOLDBEES": "GOLDBEES.NS",
     "NIFTYBEES": "NIFTYBEES.NS",
+    # US/Canada equity legs for the EMA-RS rotation page (see
+    # ema_rs_rotation_engine.EQUITY_LEGS): SPY (USD), XSP (CAD-hedged), XIU (TSX 60).
+    "SPY": "SPY",
+    "XSP": "XSP.TO",
+    "XIU": "XIU.TO",
 }
 
 MAX_RETRIES = 3

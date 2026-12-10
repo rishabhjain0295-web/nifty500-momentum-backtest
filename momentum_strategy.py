@@ -16,6 +16,10 @@ page already uses.
 import pandas as pd
 
 from backtest_engine import (
+    benchmark_file_for_universe,
+    drop_incomplete_periods,
+    is_non_india_universe,
+    is_us_universe,
     load_benchmark,
     load_gold_series,
     load_membership_matrix,
@@ -23,6 +27,7 @@ from backtest_engine import (
     load_universe_symbols,
     load_wide_daily_field,
     run_backtest,
+    stocks_dir_for_universe,
 )
 
 SAVEABLE_PARAM_KEYS = [
@@ -43,26 +48,37 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
     is_weekly = parameters.get("rebal_freq") == "Weekly"
     price_freq = "W-FRI" if is_weekly else "ME"
 
-    monthly_prices = load_prices(parameters["price_col"], price_freq)
+    universe = parameters["universe"]
+    is_us = is_non_india_universe(universe)
+    stocks_dir = stocks_dir_for_universe(universe)
+    monthly_prices = drop_incomplete_periods(load_prices(parameters["price_col"], price_freq, stocks_dir))
+    # The point-in-time calendar is Nifty 500-only -- never apply it to US
+    # universes (their snapshot restriction is allowed_symbols below), even
+    # if a saved config has the toggle on.
     membership = (
         load_membership_matrix(monthly_prices.index, monthly_prices.columns)
-        if parameters.get("use_membership_filter") else None
+        if parameters.get("use_membership_filter") and not is_us else None
     )
     allowed_symbols = (
-        None if parameters["universe"] == "Nifty 500"
-        else load_universe_symbols(parameters["universe"])
+        None if universe == "Nifty 500"
+        else load_universe_symbols(universe)
     )
-    bench_px = load_benchmark(parameters["price_col"], price_freq)
-    gold_px = load_gold_series(parameters["price_col"]) if parameters.get("use_regime_filter") else None
+    bench_px = load_benchmark(parameters["price_col"], price_freq, benchmark_file_for_universe(universe))
+    # GOLDBEES regime vs the Nifty 500 is India-only (disabled in the UI for
+    # US universes; forced off here too, in case a saved config predates that).
+    use_regime_filter = bool(parameters.get("use_regime_filter")) and not is_us
+    gold_px = load_gold_series(parameters["price_col"]) if use_regime_filter else None
     max_dd_52w = parameters.get("max_drawdown_from_52w_high_pct")
-    daily_prices_for_52w_high = load_wide_daily_field(parameters["price_col"]) if max_dd_52w is not None else None
+    daily_prices_for_52w_high = (
+        load_wide_daily_field(parameters["price_col"], stocks_dir) if max_dd_52w is not None else None
+    )
 
     _, holdings_history = run_backtest(
         monthly_prices, membership,
         parameters["lookback_months"], parameters["skip_months"], parameters["hold_months"],
         parameters["n_stocks"], parameters["min_price"],
         parameters.get("use_exit_band", False), parameters.get("exit_band_pct", 0.0),
-        parameters.get("use_regime_filter", False), bench_px, gold_px,
+        use_regime_filter, bench_px, gold_px,
         parameters.get("gold_entry_lookback", 150), parameters.get("gold_exit_lookback", 55),
         parameters.get("weighting_mode", "equal_monthly"), allowed_symbols,
         max_volatility_pct=parameters.get("max_volatility_pct"),
@@ -71,7 +87,14 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         daily_prices_for_52w_high=daily_prices_for_52w_high,
         max_drawdown_from_52w_high_pct=max_dd_52w,
     )
-    return holdings_history
+    # Drop the in-progress period's rebalance, if present: its date is the
+    # resample calendar period-end label (e.g. Dec-31) which lies in the
+    # future until that period completes -- saved strategies' "current
+    # positions" and entry/exit events must reflect completed rebalances
+    # only, matching what app.py's All Trades / Current Holdings show.
+    today_ts = pd.Timestamp.today().normalize()
+    complete = [(d, h) for d, h in holdings_history if d <= today_ts]
+    return complete or holdings_history
 
 
 def holdings_history_to_events(holdings_history, since_date: pd.Timestamp) -> list[dict]:

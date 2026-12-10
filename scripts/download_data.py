@@ -28,6 +28,10 @@ END = None  # None = through today
 INDEX_TICKERS = {
     "NIFTY500": "^CRSLDX",
     "NIFTY50": "^NSEI",
+    # Nifty 100's own benchmark file (benchmark for the Nifty 100 universe,
+    # the pair of NASDAQ-100). Yahoo's ^CNX100 history starts 2005-11-30 --
+    # like ^CRSLDX it doesn't reach 1998, see README's Data section.
+    "NIFTY100": "^CNX100",
 }
 
 MAX_RETRIES = 3

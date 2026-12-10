@@ -28,42 +28,86 @@ selection rule.
 import pandas as pd
 import streamlit as st
 
-from backtest_engine import NSE_UNIVERSES, compute_momentum_ranking, compute_trailing_volatility, ensure_stock_data
+from backtest_engine import (
+    UNIVERSES,
+    compute_momentum_ranking,
+    compute_trailing_volatility,
+    drop_incomplete_periods,
+    ensure_stock_data,
+    currency_for_universe,
+    default_min_price_for_universe,
+    ensure_stock_data_for_universe,
+    is_ca_universe,
+    is_us_universe,
+    stocks_dir_for_universe,
+)
 from streamlit_cache import (
+    _save_universe_choice,
     cached_load_current_universe,
     cached_load_daily_prices,
     cached_load_prices,
+    cached_load_universe_df,
     cached_load_universe_symbols,
+    sync_universe_widget,
 )
 
-st.set_page_config(page_title="Nifty 500 Stock Ranker", layout="wide")
+# Shared "universe_select" state with the Backtest/SIP pages (see app.py):
+# the last-selected universe carries over when navigating between pages.
+_universe_for_title = st.session_state.get("universe_select", "Nifty 500")
+if _universe_for_title not in UNIVERSES:
+    _universe_for_title = "Nifty 500"
+st.set_page_config(page_title=f"{_universe_for_title} Stock Ranker", layout="wide")
 
 with st.spinner("Fetching price data (first run only)..."):
     ensure_stock_data()
 
-st.title("Nifty 500 Stock Ranker")
+st.title(f"{_universe_for_title} Stock Ranker")
 st.caption(
-    "Ranks the current Nifty 500 constituents by trailing return, using the same formula "
-    "as the momentum backtest (see the Backtest page) -- useful for checking what your next "
-    "scheduled rebalance would pick, or monitoring an existing portfolio's ranks against "
-    "your exit rule."
+    "Ranks the selected Universe's CURRENT constituents by trailing return (Nifty 500 by "
+    "default; S&P 500 / NASDAQ-100 load US prices from data/us_stocks/, Canada 500 / "
+    "US CDRs load CAD prices from data/ca_stocks/), using the same "
+    "formula as the momentum backtest (see the Backtest page) -- useful for checking what "
+    "your next scheduled rebalance would pick, or monitoring an existing portfolio's ranks "
+    "against your exit rule."
 )
 
 with st.sidebar:
     st.header("Universe")
-    universe_options = list(NSE_UNIVERSES.keys()) + ["All ~970 symbols (no restriction)"]
+    universe_options = list(UNIVERSES.keys()) + ["All ~970 symbols (no restriction)"]
+    sync_universe_widget("ranker_universe", universe_options)
     universe_label = st.selectbox(
-        "Universe", universe_options, index=universe_options.index("Nifty 500"),
-        help="Restricts ranking to one NSE index's CURRENT constituents. 'All ~970 symbols' "
-             "ranks every symbol in the dataset, including historical/delisted names kept for "
-             "backtesting -- not investable, shown for reference only."
+        "Universe", universe_options, index=universe_options.index("Nifty 500"), key="ranker_universe",
+        on_change=_save_universe_choice, args=("ranker_universe",),
+        help="Restricts ranking to one index's CURRENT constituents (the US S&P 500 / "
+             "NASDAQ-100 entries rank US stocks from data/us_stocks/, Canada 500 ranks TSX "
+             "stocks from data/ca_stocks/). 'All ~970 symbols' "
+             "ranks every Indian symbol in the dataset, including historical/delisted names "
+             "kept for backtesting -- not investable, shown for reference only."
     )
+    is_us = is_us_universe(universe_label)
+    is_ca = is_ca_universe(universe_label)
+    is_non_india = is_us or is_ca
+    stocks_dir = stocks_dir_for_universe(universe_label)
+    market_data_ok = True
+    if is_non_india:
+        _dl_script = "scripts/download_us_data.py" if is_us else "scripts/download_ca_data.py"
+        with st.spinner(f"Fetching {stocks_dir.name} price data (first run only)..."):
+            market_data_ok = ensure_stock_data_for_universe(universe_label)
+        if not market_data_ok:
+            st.warning(
+                f"Price data (data/{stocks_dir.name}/) isn't available on this deployment yet -- "
+                f"run `python {_dl_script}` (see README)."
+            )
     allowed_symbols = None if universe_label.startswith("All") else cached_load_universe_symbols(universe_label)
     if allowed_symbols is not None:
         st.caption(
             f"Restricted to the current {len(allowed_symbols)} constituents of {universe_label}. "
-            "Company name/industry lookup below is still keyed off the Nifty 500 list, so a "
-            "stock outside it (e.g. from Microcap 250) shows '-' for those two columns."
+            + (
+                "Company names/sectors below come from the universe list itself."
+                if is_non_india else
+                "Company name/industry lookup below is still keyed off the Nifty 500 list, so a "
+                "stock outside it (e.g. from Microcap 250) shows '-' for those two columns."
+            )
         )
 
     st.header("Ranking parameters")
@@ -79,7 +123,7 @@ with st.sidebar:
     if is_weekly:
         lookback_months = st.slider(
             "Trailing return lookback (weeks)", min_value=4, max_value=104, value=52, step=1,
-            help="52 weeks is the weekly equivalent of the monthly mode's 12-month default."
+            help="52 weeks is roughly a 12-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
@@ -91,7 +135,10 @@ with st.sidebar:
             "Skip period (months)", min_value=0, max_value=3, value=1, step=1,
             help="Excludes the most recent N months from the lookback, to avoid short-term reversal effects."
         )
-    min_price = st.number_input("Minimum price filter (Rs)", min_value=0.0, value=10.0, step=5.0)
+    min_price = st.number_input(
+        f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,
+        value=default_min_price_for_universe(universe_label), step=5.0,  # Rs10 IN / $1 US+CA / $0 CDRs (see app.py)
+    )
 
     st.header("Volatility & risk-adjusted ranking")
     ranking_method_label = st.radio(
@@ -168,8 +215,15 @@ with st.sidebar:
                  f"min_value, Streamlit's date picker defaults to roughly 10 years before the "
                  f"date above -- min_value=1998-01-01 matches this app's actual price history."
         )
-monthly_prices = cached_load_prices(price_col, price_freq)
-daily_prices_for_52w_high = cached_load_daily_prices(price_col)[0] if use_52w_high_filter else None
+if is_non_india and not market_data_ok:
+    st.stop()
+
+monthly_prices = cached_load_prices(price_col, price_freq, stocks_dir)
+# Rank "as of" the last COMPLETED period, not the in-progress period's future
+# calendar label (its ranking window/min-price would use partial current-period
+# prices as if the period had ended) -- matches the Backtest page.
+monthly_prices = drop_incomplete_periods(monthly_prices)
+daily_prices_for_52w_high = cached_load_daily_prices(price_col, stocks_dir)[0] if use_52w_high_filter else None
 if custom_as_of_date is not None:
     eligible_dates = monthly_prices.index[monthly_prices.index <= pd.Timestamp(custom_as_of_date)]
     if len(eligible_dates) == 0:
@@ -187,6 +241,16 @@ name_by_symbol = dict(zip(universe_df["Symbol"], universe_df["Company Name"]))
 industry_by_symbol = (
     dict(zip(universe_df["Symbol"], universe_df["Industry"])) if "Industry" in universe_df.columns else {}
 )
+if is_non_india:
+    # Non-Indian universe files (get_us_universes.py / get_ca_universes.py)
+    # carry their own company names/sectors -- the Nifty 500 list above knows
+    # none of these tickers.
+    us_df = cached_load_universe_df(universe_label)
+    if "Company Name" in us_df.columns:
+        name_by_symbol = dict(zip(us_df["Symbol"], us_df["Company Name"]))
+    sector_col = next((c for c in us_df.columns if "Sector" in c), None)
+    if sector_col is not None:
+        industry_by_symbol = dict(zip(us_df["Symbol"], us_df[sector_col]))
 
 ranked = compute_momentum_ranking(
     monthly_prices, None, as_of_date, lookback_months, skip_months, min_price, allowed_symbols,
@@ -251,6 +315,8 @@ else:
     table["CompanyName"] = table["Symbol"].map(name_by_symbol).fillna("-")
     table["Industry"] = table["Symbol"].map(industry_by_symbol).fillna("-")
     table["LastPrice"] = table["Symbol"].map(monthly_prices.loc[as_of_date])
+    _last_price_col = f"LastPrice ({currency_for_universe(universe_label)})"
+    table = table.rename(columns={"LastPrice": _last_price_col})
     volatility = compute_trailing_volatility(monthly_prices, as_of_date, lookback_months, skip_months)
     table["Volatility"] = table["Symbol"].map(volatility) if volatility is not None else None
 
@@ -280,16 +346,16 @@ else:
 
     score_fmt = "{:.2f}" if use_risk_adjusted else "{:.2%}"
     st.dataframe(
-        table[["Rank", "Symbol", "CompanyName", "Industry", score_col, "Volatility", "LastPrice", "Zone"]]
+        table[["Rank", "Symbol", "CompanyName", "Industry", score_col, "Volatility", _last_price_col, "Zone"]]
         .style.apply(highlight_zone, axis=1)
-        .format({score_col: score_fmt, "Volatility": "{:.2%}", "LastPrice": "{:.2f}"}),
+        .format({score_col: score_fmt, "Volatility": "{:.2%}", _last_price_col: "{:.2f}"}),
         hide_index=True, height=600, width="stretch",
     )
 
     st.download_button(
         "Download full ranking as CSV",
         table.to_csv(index=False).encode("utf-8"),
-        file_name=f"nifty500_ranking_{as_of_date.date()}.csv",
+        file_name=f"{UNIVERSES.get(universe_label, 'all')}_ranking_{as_of_date.date()}.csv",
         mime="text/csv",
     )
 

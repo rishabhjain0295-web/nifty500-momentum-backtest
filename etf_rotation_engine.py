@@ -20,6 +20,8 @@ rebalance date's own closing price (same simplification the repo's
 stock-momentum engine uses) -- no intraday lookahead-safe execution,
 no slippage, no transaction costs.
 """
+from __future__ import annotations
+
 from pathlib import Path
 
 import numpy as np

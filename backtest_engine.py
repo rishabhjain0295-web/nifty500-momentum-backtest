@@ -29,9 +29,13 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 STOCKS_DIR = ROOT / "data" / "stocks"
+US_STOCKS_DIR = ROOT / "data" / "us_stocks"
+CA_STOCKS_DIR = ROOT / "data" / "ca_stocks"
 INDEX_DIR = ROOT / "data" / "index"
 ETF_DIR = ROOT / "data" / "etfs"
 HOURLY_DIR = ROOT / "data" / "hourly"
+US_HOURLY_DIR = ROOT / "data" / "us_hourly"
+CA_HOURLY_DIR = ROOT / "data" / "ca_hourly"
 FIFTEEN_MIN_DIR = ROOT / "data" / "15min"
 THIRTY_MIN_DIR = ROOT / "data" / "30min"
 MUTUAL_FUND_DIR = ROOT / "data" / "mutual_funds"
@@ -47,6 +51,10 @@ HOURLY_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-b
 FIFTEEN_MIN_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/15min.zip"
 THIRTY_MIN_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/30min.zip"
 MUTUAL_FUND_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/mutual_funds.zip"
+US_DATA_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/us_stocks.zip"
+CA_DATA_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/ca_stocks.zip"
+US_HOURLY_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/us_hourly.zip"
+CA_HOURLY_ARCHIVE_URL = "https://github.com/rishabhjain0295-web/nifty500-momentum-backtest/releases/download/data-v1/ca_hourly.zip"
 
 
 def _ensure_data_from_archive(target_dir: Path, archive_url: str | None, env_var: str, fallback_url: str) -> None:
@@ -78,11 +86,91 @@ def ensure_stock_data(archive_url: str | None = None) -> None:
     _ensure_data_from_archive(STOCKS_DIR, archive_url, "DATA_ARCHIVE_URL", DATA_ARCHIVE_URL)
 
 
+def ensure_us_stock_data(archive_url: str | None = None) -> bool:
+    """Download and extract data/us_stocks/ (S&P 500 + NASDAQ-100 prices, see
+    scripts/download_us_data.py) from a GitHub Release asset if it isn't
+    already present. Kept in its OWN directory, never merged into
+    data/stocks/: the loaders default to data/stocks/, so dropping US
+    tickers (AAPL, MSFT, ...) in there would leak them into Indian
+    backtests whenever a universe/membership restriction happens to be off.
+
+    Unlike ensure_stock_data, this NEVER raises: the us_stocks.zip release
+    asset is an optional add-on (created by running
+    scripts/download_us_data.py once and uploading the zip -- see README),
+    so a deployment that hasn't done that yet should degrade to a warning
+    on the US universes, not crash the whole app. Returns True if US price
+    files are available afterwards."""
+    try:
+        _ensure_data_from_archive(US_STOCKS_DIR, archive_url, "US_DATA_ARCHIVE_URL", US_DATA_ARCHIVE_URL)
+    except Exception as e:
+        print(f"Warning: could not fetch US stock data archive: {e}")
+        return False
+    return US_STOCKS_DIR.exists() and any(US_STOCKS_DIR.glob("*.csv"))
+
+
+def ensure_ca_stock_data(archive_url: str | None = None) -> bool:
+    """Canadian counterpart of ensure_us_stock_data: bootstraps
+    data/ca_stocks/ (S&P/TSX Composite prices, see
+    scripts/download_ca_data.py) from the ca_stocks.zip Release asset if
+    present, never raises (the asset is an optional add-on until the owner
+    uploads it), returns True iff CA price files are available afterwards.
+    Kept out of data/stocks/ for the same leakage reason as the US dir."""
+    try:
+        _ensure_data_from_archive(CA_STOCKS_DIR, archive_url, "CA_DATA_ARCHIVE_URL", CA_DATA_ARCHIVE_URL)
+    except Exception as e:
+        print(f"Warning: could not fetch CA stock data archive: {e}")
+        return False
+    return CA_STOCKS_DIR.exists() and any(CA_STOCKS_DIR.glob("*.csv"))
+
+
 def ensure_hourly_data(archive_url: str | None = None) -> None:
     """Download and extract data/hourly/ (used by the EMA-crossover swing
     strategy's hourly variant) from a GitHub Release asset if it's not
     already present. No-op if data/hourly/ already has files."""
     _ensure_data_from_archive(HOURLY_DIR, archive_url, "HOURLY_ARCHIVE_URL", HOURLY_ARCHIVE_URL)
+
+
+def ensure_us_hourly_data(archive_url: str | None = None) -> bool:
+    """US counterpart of ensure_ca_stock_data for hourly bars
+    (data/us_hourly/, scripts/download_us_ca_hourly_data.py): tolerant
+    bootstrap from us_hourly.zip, never raises, True iff files exist."""
+    try:
+        _ensure_data_from_archive(US_HOURLY_DIR, archive_url, "US_HOURLY_ARCHIVE_URL", US_HOURLY_ARCHIVE_URL)
+    except Exception as e:
+        print(f"Warning: could not fetch US hourly data archive: {e}")
+        return False
+    return US_HOURLY_DIR.exists() and any(US_HOURLY_DIR.glob("*.csv"))
+
+
+def ensure_ca_hourly_data(archive_url: str | None = None) -> bool:
+    """Canadian counterpart of ensure_us_hourly_data (data/ca_hourly/)."""
+    try:
+        _ensure_data_from_archive(CA_HOURLY_DIR, archive_url, "CA_HOURLY_ARCHIVE_URL", CA_HOURLY_ARCHIVE_URL)
+    except Exception as e:
+        print(f"Warning: could not fetch CA hourly data archive: {e}")
+        return False
+    return CA_HOURLY_DIR.exists() and any(CA_HOURLY_DIR.glob("*.csv"))
+
+
+def hourly_dir_for_universe(name: str) -> Path:
+    """Hourly-bars directory for a universe's market (IN/US/CA)."""
+    if is_us_universe(name):
+        return US_HOURLY_DIR
+    if is_ca_universe(name):
+        return CA_HOURLY_DIR
+    return HOURLY_DIR
+
+
+def ensure_hourly_data_for_universe(name: str) -> bool:
+    """Bootstrap hourly bars for a universe's market. India keeps its
+    original raising behaviour; US/CA are the tolerant add-ons."""
+    market = market_for_universe(name)
+    if market == "US":
+        return ensure_us_hourly_data()
+    if market == "CA":
+        return ensure_ca_hourly_data()
+    ensure_hourly_data()
+    return True
 
 
 def ensure_15min_data(archive_url: str | None = None) -> None:
@@ -112,12 +200,12 @@ def ensure_mutual_fund_data(archive_url: str | None = None) -> None:
     _ensure_data_from_archive(MUTUAL_FUND_DIR, archive_url, "MUTUAL_FUND_ARCHIVE_URL", MUTUAL_FUND_ARCHIVE_URL)
 
 
-def _consolidated_parquet_path(field: str) -> Path:
+def _consolidated_parquet_path(field: str, stocks_dir: Path = STOCKS_DIR) -> Path:
     slug = field.lower().replace(" ", "")
-    return STOCKS_DIR / f"_consolidated_{slug}.parquet"
+    return stocks_dir / f"_consolidated_{slug}.parquet"
 
 
-def _build_wide_daily_field(field: str) -> pd.DataFrame:
+def _build_wide_daily_field(field: str, stocks_dir: Path = STOCKS_DIR) -> pd.DataFrame:
     """The expensive path: opens and parses every symbol's CSV
     individually to pull out one field ('Adj Close', 'Close', or
     'Open') and concats them into one wide (date x symbol) DataFrame.
@@ -125,7 +213,7 @@ def _build_wide_daily_field(field: str) -> pd.DataFrame:
     see load_wide_daily_field's docstring for why that's the uncommon
     case."""
     frames = {}
-    for f in STOCKS_DIR.glob("*.csv"):
+    for f in stocks_dir.glob("*.csv"):
         sym = f.stem
         try:
             df = pd.read_csv(f, index_col=0, parse_dates=True)
@@ -138,7 +226,7 @@ def _build_wide_daily_field(field: str) -> pd.DataFrame:
             continue
         frames[sym] = s
     if not frames:
-        raise RuntimeError(f"No usable '{field}' price data found in {STOCKS_DIR}")
+        raise RuntimeError(f"No usable '{field}' price data found in {stocks_dir}")
     return pd.DataFrame(frames).sort_index()
 
 
@@ -166,7 +254,7 @@ def _clean_bad_ticks(wide: pd.DataFrame) -> pd.DataFrame:
     return wide.where(~spike, replacement)
 
 
-def load_wide_daily_field(field: str) -> pd.DataFrame:
+def load_wide_daily_field(field: str, stocks_dir: Path = STOCKS_DIR) -> pd.DataFrame:
     """Full daily (unresampled) wide price history for one OHLC-ish
     field ('Adj Close', 'Close', or 'Open'), symbol columns -- the
     shared, expensive-to-build input behind load_prices and
@@ -188,13 +276,13 @@ def load_wide_daily_field(field: str) -> pd.DataFrame:
     run against it. Either way, the result has already been through
     _clean_bad_ticks (see its docstring) before being cached, so every
     caller benefits without needing to know about it."""
-    parquet_path = _consolidated_parquet_path(field)
+    parquet_path = _consolidated_parquet_path(field, stocks_dir)
     if parquet_path.exists():
         try:
             return pd.read_parquet(parquet_path)
         except Exception:
             pass  # fall through and rebuild if the cached file is somehow unreadable
-    wide = _clean_bad_ticks(_build_wide_daily_field(field))
+    wide = _clean_bad_ticks(_build_wide_daily_field(field, stocks_dir))
     try:
         wide.to_parquet(parquet_path, compression="zstd")
     except Exception:
@@ -202,7 +290,7 @@ def load_wide_daily_field(field: str) -> pd.DataFrame:
     return wide
 
 
-def load_prices(price_col: str = "Adj Close", freq: str = "ME") -> pd.DataFrame:
+def load_prices(price_col: str = "Adj Close", freq: str = "ME", stocks_dir: Path = STOCKS_DIR) -> pd.DataFrame:
     """Wide DataFrame of period-end prices, symbol columns -- see
     load_wide_daily_field for where the underlying daily data comes
     from. freq is any pandas resample rule -- "ME" (the default,
@@ -214,10 +302,34 @@ def load_prices(price_col: str = "Adj Close", freq: str = "ME") -> pd.DataFrame:
     for lookback/skip, not calendar-month arithmetic -- so lookback/skip/
     hold counts passed alongside a "W-FRI" frame are interpreted in WEEKS,
     not months."""
-    return load_wide_daily_field(price_col).resample(freq).last()
+    return load_wide_daily_field(price_col, stocks_dir).resample(freq).last()
 
 
-def load_daily_prices(price_col: str = "Adj Close") -> tuple[pd.DataFrame, pd.DataFrame]:
+def drop_incomplete_periods(prices: pd.DataFrame, today: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Drop the final resample bucket(s) whose calendar period-end LABEL is
+    still in the future -- the in-progress period.
+
+    load_prices resamples daily data with e.g. "ME"/"W-FRI", so the current
+    partial period appears as a row labelled with its future calendar
+    period-end (2026-12-31 on Dec-09, holding a value through Dec-04).
+    Treating that row as a completed period is wrong three ways, all found
+    in audit: KPIs/equity/yearly returns compound a few days of trading as
+    if it were a full month; a "rebalance" is simulated at the future label
+    (future-dated trade entries, intended next-period holdings shown as
+    current); and date ranges print the future label.
+
+    A period is complete here iff its label <= today -- the same rule
+    app.py's "latest complete month" widget already used. (Month-end
+    labels falling on a weekend are kept once today passes them, even
+    though their last trading day is the preceding Friday -- the label is
+    the WINDOW's end, and by then no more trading days can fall inside it.)
+    Pages that present "current" positions/returns should pass their
+    resampled prices through here before running the backtest."""
+    today = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today).normalize()
+    return prices.loc[prices.index <= today]
+
+
+def load_daily_prices(price_col: str = "Adj Close", stocks_dir: Path = STOCKS_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Loads daily close (price_col) and daily open prices, WITHOUT resampling
     to monthly. Only used by the stoploss/re-entry overlay (apply_stoploss)
     and T+1 execution lag (apply_execution_lag), which need day-by-day
@@ -244,8 +356,8 @@ def load_daily_prices(price_col: str = "Adj Close") -> tuple[pd.DataFrame, pd.Da
     (a symbol missing any of them is dropped), matching the old
     single-pass-per-file behavior even though each field is now loaded
     (and cached) independently via load_wide_daily_field."""
-    daily_close = load_wide_daily_field(price_col)
-    daily_open_raw = load_wide_daily_field("Open")
+    daily_close = load_wide_daily_field(price_col, stocks_dir)
+    daily_open_raw = load_wide_daily_field("Open", stocks_dir)
     common_symbols = daily_close.columns.intersection(daily_open_raw.columns)
     daily_close = daily_close[common_symbols]
     daily_open_raw = daily_open_raw[common_symbols]
@@ -253,7 +365,7 @@ def load_daily_prices(price_col: str = "Adj Close") -> tuple[pd.DataFrame, pd.Da
     if price_col == "Close":
         return daily_close, daily_open_raw
 
-    daily_close_raw = load_wide_daily_field("Close")
+    daily_close_raw = load_wide_daily_field("Close", stocks_dir)
     common_symbols = common_symbols.intersection(daily_close_raw.columns)
     daily_close = daily_close[common_symbols]
     daily_open_raw = daily_open_raw[common_symbols]
@@ -265,7 +377,7 @@ def load_daily_prices(price_col: str = "Adj Close") -> tuple[pd.DataFrame, pd.Da
     return daily_close, daily_open
 
 
-def load_daily_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def load_daily_ohlc(stocks_dir: Path = STOCKS_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Loads raw (unadjusted) daily Open/High/Low/Close for every stock --
     used by swing_engine.py, which trades on actual price action (gaps,
     N-day highs/lows) rather than total-return series. Deliberately uses
@@ -273,7 +385,7 @@ def load_daily_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Data
     trader actually saw on the chart, and mixing an adjusted close with raw
     High/Low would misalign around dividend/split dates."""
     open_frames, high_frames, low_frames, close_frames = {}, {}, {}, {}
-    for f in STOCKS_DIR.glob("*.csv"):
+    for f in stocks_dir.glob("*.csv"):
         sym = f.stem
         try:
             df = pd.read_csv(f, index_col=0, parse_dates=True)
@@ -289,7 +401,7 @@ def load_daily_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Data
         low_frames[sym] = l
         close_frames[sym] = c
     if not close_frames:
-        raise RuntimeError(f"No usable daily OHLC data found in {STOCKS_DIR}")
+        raise RuntimeError(f"No usable daily OHLC data found in {stocks_dir}")
     daily_open = pd.DataFrame(open_frames).sort_index()
     daily_high = pd.DataFrame(high_frames).sort_index()
     daily_low = pd.DataFrame(low_frames).sort_index()
@@ -297,7 +409,7 @@ def load_daily_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Data
     return daily_open, daily_high, daily_low, daily_close
 
 
-def load_hourly_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_hourly_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Loads hourly Open/Close from data/hourly/ (see
     scripts/download_hourly_data.py) for the hourly EMA-crossover swing
     strategy. Only Open/Close are needed (the EMA strategy trades on
@@ -311,7 +423,7 @@ def load_hourly_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
     calendar this gets aligned against is itself naive.
     """
     open_frames, close_frames = {}, {}
-    for f in HOURLY_DIR.glob("*.csv"):
+    for f in hourly_dir.glob("*.csv"):
         sym = f.stem
         try:
             df = pd.read_csv(f, index_col=0, parse_dates=True)
@@ -327,19 +439,19 @@ def load_hourly_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
         open_frames[sym] = o
         close_frames[sym] = c
     if not close_frames:
-        raise RuntimeError(f"No usable hourly data found in {HOURLY_DIR}")
+        raise RuntimeError(f"No usable hourly data found in {hourly_dir}")
     hourly_open = pd.DataFrame(open_frames).sort_index()
     hourly_close = pd.DataFrame(close_frames).sort_index()
     return hourly_open, hourly_close
 
 
-def load_hourly_full_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def load_hourly_full_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Like load_hourly_ohlc, but also loads High/Low -- needed by the ORB
     (Opening Range Breakout) swing strategy to capture the actual high/low
     of the opening range bar(s), not just their close. Same data/hourly/
     source, same ~2-3 year window, same tz-naive conversion."""
     open_frames, high_frames, low_frames, close_frames = {}, {}, {}, {}
-    for f in HOURLY_DIR.glob("*.csv"):
+    for f in hourly_dir.glob("*.csv"):
         sym = f.stem
         try:
             df = pd.read_csv(f, index_col=0, parse_dates=True)
@@ -357,7 +469,7 @@ def load_hourly_full_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, p
         low_frames[sym] = l
         close_frames[sym] = c
     if not close_frames:
-        raise RuntimeError(f"No usable hourly data found in {HOURLY_DIR}")
+        raise RuntimeError(f"No usable hourly data found in {hourly_dir}")
     return (
         pd.DataFrame(open_frames).sort_index(),
         pd.DataFrame(high_frames).sort_index(),
@@ -366,7 +478,7 @@ def load_hourly_full_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, p
     )
 
 
-def load_2h_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_2h_ohlc(hourly_dir: Path = HOURLY_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Resamples load_hourly_ohlc()'s bars into 2-hour bars, for the Short
     Momentum (F&O) swing strategy's "2 hourly" timeframe option. NSE's
     session doesn't start on an even clock hour (9:15, not 9:00), so a
@@ -377,7 +489,7 @@ def load_2h_ohlc() -> tuple[pd.DataFrame, pd.DataFrame]:
     -- open = the pair's first bar's open, close = the pair's last bar's
     close, labeled with the last bar's timestamp.
     """
-    hourly_open, hourly_close = load_hourly_ohlc()
+    hourly_open, hourly_close = load_hourly_ohlc(hourly_dir)
     day = pd.Series(hourly_close.index.date, index=hourly_close.index)
     pair_seq = hourly_close.groupby(day).cumcount() // 2
     pair_key = day.astype(str) + "_" + pair_seq.astype(str)
@@ -518,8 +630,15 @@ def load_hourly_upstox_full_ohlc() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataF
     return open_1h.sort_index(), high_1h.sort_index(), low_1h.sort_index(), close_1h.sort_index()
 
 
-def load_benchmark(price_col: str = "Adj Close", freq: str = "ME") -> pd.Series:
-    f = INDEX_DIR / "NIFTY500.csv"
+def load_benchmark(price_col: str = "Adj Close", freq: str = "ME", benchmark_file: str = "NIFTY500.csv") -> pd.Series:
+    """Index level series for one of data/index/<benchmark_file>.csv -- the
+    default NIFTY500.csv preserves the original behavior; the US universes
+    pass SP500.csv / NASDAQ100.csv (see BENCHMARK_FILES below). Falls back
+    to NIFTY500.csv if the requested file hasn't been downloaded yet, so a
+    fresh deployment degrades to the old benchmark instead of crashing."""
+    f = INDEX_DIR / benchmark_file
+    if not f.exists() and benchmark_file != "NIFTY500.csv":
+        f = INDEX_DIR / "NIFTY500.csv"
     df = pd.read_csv(f, index_col=0, parse_dates=True)
     col = price_col if price_col in df.columns else "Close"
     s = df[col].dropna().sort_index()
@@ -554,9 +673,18 @@ def load_liquid_series(price_col: str = "Adj Close") -> pd.Series:
 # used everywhere else in this project: it's the actual investable instrument.
 CORRECTION_INSTRUMENTS: dict[str, tuple[Path, str]] = {
     "Nifty 50": (INDEX_DIR, "NIFTY50.csv"),
+    "Nifty 100": (INDEX_DIR, "NIFTY100.csv"),
     "Nifty 500": (INDEX_DIR, "NIFTY500.csv"),
     "Nifty Midcap 150": (INDEX_DIR, "NIFTYMIDCAP150.csv"),
     "Nifty Smallcap 250": (INDEX_DIR, "NIFTYSMLCAP250.csv"),
+    # US counterparts (see scripts/download_us_data.py): S&P 500 is the US
+    # broad-500 match for Nifty 500, NASDAQ-100 the large-100 match for
+    # Nifty 100. Index levels only -- no US stock data needed here.
+    "S&P 500": (INDEX_DIR, "SP500.csv"),
+    "NASDAQ-100": (INDEX_DIR, "NASDAQ100.csv"),
+    "S&P/TSX Composite": (INDEX_DIR, "TSX.csv"),
+    "S&P 500 CAD Hedged (XSP)": (INDEX_DIR, "SP500H.csv"),
+
     "Gold (GOLDBEES)": (ETF_DIR, "GOLDBEES.csv"),
 }
 
@@ -687,13 +815,178 @@ NSE_UNIVERSES: dict[str, str] = {
     "Nifty Alpha 50": "niftyalpha50",
 }
 
+# US counterparts, paired by size with the two NSE universes above:
+#   S&P 500    <-> Nifty 500 (broad ~500 US large caps, US_STOCKS_DIR prices,
+#                              SP500.csv benchmark -- Yahoo ^GSPC)
+#   NASDAQ-100 <-> Nifty 100 (100 US large caps, tech-heavy,
+#                              NASDAQ100.csv benchmark -- Yahoo ^NDX)
+# Same CURRENT-snapshot semantics as the non-Nifty-500 NSE universes (no
+# point-in-time membership calendar exists for them here -- see
+# scripts/get_us_universes.py / download_us_data.py), and their prices live
+# in data/us_stocks/, never data/stocks/ (see ensure_us_stock_data).
+US_UNIVERSES: dict[str, str] = {
+    "S&P 500": "sp500",
+    "NASDAQ-100": "nasdaq100",
+}
+
+# Canadian counterpart, labelled "Canada 500" in the UI as the broad-market
+# match for the S&P 500 -- but note Canada has no 500-stock cap-weighted
+# index: the underlying index is the S&P/TSX Composite, which has only
+# ~220-240 constituents (see scripts/get_ca_universes.py). Prices are CAD
+# TSX listings from data/ca_stocks/ (Yahoo ".TO" tickers, stored bare like
+# the NSE symbols), benchmark is the S&P/TSX Composite (^GSPTSE).
+CA_UNIVERSES: dict[str, str] = {
+    "Canada 500": "tsxcomposite",
+    # CIBC CAD-hedged CDRs only (NVDA, AAPL, MSFT, ... on TSX) -- a
+    # CDR-only pool, benchmarked to XSP (S&P 500 hedged to CAD) rather than
+    # the TSX. Listings began Jan-2022, so it is only eligible from ~2022.
+    "US CDRs (CAD Hedged)": "uscdrs",
+}
+
+# Every universe the Universe selectors offer, ordered so each US index sits
+# right after the NSE index it matches. NSE_UNIVERSES is kept as its own dict
+# (the Swing page deliberately offers only those -- its intraday data is
+# NSE-specific; see pages/3_Swing_Trading.py).
+UNIVERSES: dict[str, str] = {}
+for _label, _key in NSE_UNIVERSES.items():
+    UNIVERSES[_label] = _key
+    if _label == "Nifty 100":
+        UNIVERSES["NASDAQ-100"] = US_UNIVERSES["NASDAQ-100"]
+    elif _label == "Nifty 500":
+        UNIVERSES["S&P 500"] = US_UNIVERSES["S&P 500"]
+        UNIVERSES["Canada 500"] = CA_UNIVERSES["Canada 500"]
+        UNIVERSES["US CDRs (CAD Hedged)"] = CA_UNIVERSES["US CDRs (CAD Hedged)"]
+del _label, _key
+
+# Benchmark index file per universe -- only the four paired universes get
+# their own benchmark; every other universe keeps benchmarking against the
+# Nifty 500, exactly as before this mapping existed (picking "Nifty 50" as a
+# universe never changed the benchmark line either).
+BENCHMARK_FILES: dict[str, str] = {
+    "Nifty 100": "NIFTY100.csv",
+    "NASDAQ-100": "NASDAQ100.csv",
+    "Nifty 500": "NIFTY500.csv",
+    "S&P 500": "SP500.csv",
+    "Canada 500": "TSX.csv",
+    "US CDRs (CAD Hedged)": "SP500H.csv",
+}
+DEFAULT_BENCHMARK_FILE = "NIFTY500.csv"
+_BENCHMARK_LABELS: dict[str, str] = {v: k for k, v in BENCHMARK_FILES.items()}
+# The Canada universe's UI label is the requested "Canada 500", but its
+# benchmark file is the actual S&P/TSX Composite index level -- label it
+# accurately in benchmark contexts (charts/KPIs).
+_BENCHMARK_LABELS["TSX.csv"] = "S&P/TSX Composite"
+_BENCHMARK_LABELS["SP500H.csv"] = "S&P 500 CAD Hedged (XSP)"
+
+
+def is_us_universe(name: str) -> bool:
+    """True for the US universes -- drives which price directory is loaded,
+    and disables the India-only overlays (Nifty 500 membership calendar,
+    GOLDBEES regime vs Nifty 500, MTF leverage, India cost/tax simulation)."""
+    return name in US_UNIVERSES
+
+
+def is_ca_universe(name: str) -> bool:
+    """True for the Canadian universes (see CA_UNIVERSES) -- same role as
+    is_us_universe: separate price directory (data/ca_stocks/, CAD) and
+    India-only overlays disabled."""
+    return name in CA_UNIVERSES
+
+
+def is_non_india_universe(name: str) -> bool:
+    """True for every non-NSE universe (US + Canada) -- the condition under
+    which the India-specific overlays (PIT membership calendar, GOLDBEES
+    regime, MTF leverage, India cost/tax simulation) are unavailable."""
+    return is_us_universe(name) or is_ca_universe(name)
+
+
+def market_for_universe(name: str) -> str:
+    """"IN" / "US" / "CA" -- drives price directory, currency and which
+    ensure_*_stock_data bootstrap a page should call."""
+    if is_us_universe(name):
+        return "US"
+    if is_ca_universe(name):
+        return "CA"
+    return "IN"
+
+
+def currency_for_universe(name: str) -> str:
+    """Trading currency label for a universe's prices ("Rs" for NSE)."""
+    return {"US": "USD", "CA": "CAD"}.get(market_for_universe(name), "Rs")
+
+
+def default_min_price_for_universe(name: str) -> float:
+    """Default minimum-price filter for a universe's pages: Rs 10 for NSE,
+    $1 for US/Canadian universes (many constituents trade below $10), and
+    $0 for US CDRs only -- CDR units are fractional by design and their
+    synthetic pre-listing history is anchored to listing-date levels, so
+    early synthetic prices are pennies and any nominal threshold would
+    arbitrarily exclude them for years."""
+    if name == "US CDRs (CAD Hedged)":
+        return 0.0
+    return 10.0 if market_for_universe(name) == "IN" else 1.0
+
+
+def stocks_dir_for_universe(name: str) -> Path:
+    """Price directory for a universe: data/us_stocks/ for US universes,
+    data/ca_stocks/ for Canadian ones, data/stocks/ for everything NSE."""
+    if is_us_universe(name):
+        return US_STOCKS_DIR
+    if is_ca_universe(name):
+        return CA_STOCKS_DIR
+    return STOCKS_DIR
+
+
+def ensure_stock_data_for_universe(name: str) -> bool:
+    """Bootstrap the price files for a universe's market (see
+    ensure_stock_data / ensure_us_stock_data / ensure_ca_stock_data).
+    The Indian bootstrap keeps its original raising behaviour; the US/CA
+    ones are the tolerant optional add-ons. Returns True if usable price
+    files are available afterwards."""
+    market = market_for_universe(name)
+    if market == "US":
+        return ensure_us_stock_data()
+    if market == "CA":
+        return ensure_ca_stock_data()
+    ensure_stock_data()
+    return True
+
+
+def benchmark_file_for_universe(name: str) -> str:
+    """data/index/ filename to benchmark against for a universe (see
+    BENCHMARK_FILES). Falls back to NIFTY500.csv if that file hasn't been
+    downloaded yet -- load_benchmark applies the same fallback."""
+    fname = BENCHMARK_FILES.get(name, DEFAULT_BENCHMARK_FILE)
+    if fname != DEFAULT_BENCHMARK_FILE and not (INDEX_DIR / fname).exists():
+        return DEFAULT_BENCHMARK_FILE
+    return fname
+
+
+def benchmark_label_for_universe(name: str) -> str:
+    """Display label for benchmark_file_for_universe's index, e.g. "S&P 500"
+    when the universe is S&P 500, "Nifty 500" for every unpaired universe."""
+    return _BENCHMARK_LABELS.get(benchmark_file_for_universe(name), "Nifty 500")
+
+
+def load_universe_df(name: str) -> pd.DataFrame:
+    """Current constituent list for one of UNIVERSES, from
+    data/universes/<key>.csv (NSE: scripts/get_nse_universes.py, US:
+    scripts/get_us_universes.py -- the US files also carry Company Name /
+    sector columns, which the Stock Ranker uses for display)."""
+    key = UNIVERSES[name]
+    f = ROOT / "data" / "universes" / f"{key}.csv"
+    # keep_default_na=False is essential: "NA" is National Bank of Canada's
+    # real TSX ticker, and pandas' default NA values would parse it as a
+    # missing value -- silently dropping it from the Canada universe.
+    return pd.read_csv(f, dtype={"Symbol": str}, keep_default_na=False)
+
 
 def load_universe_symbols(name: str) -> set[str]:
-    """Current constituent symbols for one of NSE_UNIVERSES, from
-    data/universes/<key>.csv (see scripts/get_nse_universes.py)."""
-    key = NSE_UNIVERSES[name]
-    f = ROOT / "data" / "universes" / f"{key}.csv"
-    return set(pd.read_csv(f)["Symbol"])
+    """Current constituent symbols for one of UNIVERSES (see load_universe_df)."""
+    return {
+        s.strip() for s in load_universe_df(name)["Symbol"].astype(str)
+        if s.strip() and s.strip().lower() != "nan"
+    }
 
 
 def _momentum_window(monthly_prices: pd.DataFrame, as_of_date: pd.Timestamp, lookback_months: int, skip_months: int):
@@ -1326,6 +1619,7 @@ def build_trade_log(
     holdings_history: list[tuple[pd.Timestamp, list[str]]],
     n_stocks: int,
     capital_base_rs: float = 1_000_000.0,
+    trading_dates: pd.DatetimeIndex | None = None,
 ) -> pd.DataFrame:
     """Reconstructs discrete buy/sell trades (entry/exit date, price, qty,
     P&L) from the rebalance holdings history.
@@ -1351,7 +1645,26 @@ def build_trade_log(
 
     The "GOLD" synthetic regime marker (see run_backtest) has no entry/exit
     price in monthly_prices and is excluded from this log.
+
+    holdings_history dates are resample period-end LABELS (e.g. "ME" ->
+    calendar month-end), which are often not trading days at all (373 of
+    1265 entry dates in one audit fell on weekends; the in-progress month's
+    label can be weeks in the FUTURE relative to the last actual trading
+    day). Prices here are already the last-trading-day values in each
+    period bucket (resample().last()), so when `trading_dates` (the daily
+    trading calendar) is given, entry/exit dates are mapped back to the
+    last trading day on/before the label -- the day the price actually
+    printed -- and hold_days is measured between those actual dates.
+    Callers that want only COMPLETED rebalances (no future-dated entries
+    from the in-progress period) should also filter holdings_history to
+    labels <= today before calling, as app.py now does.
     """
+    def _actual_date(label: pd.Timestamp) -> pd.Timestamp:
+        if trading_dates is None or len(trading_dates) == 0:
+            return label
+        past = trading_dates[trading_dates <= label]
+        return past.max() if len(past) else label
+
     nav = (1 + strat_rets).cumprod()
     open_positions: dict[str, tuple] = {}  # symbol -> (entry_date, entry_price, entry_nav, entry_n_active)
     trades = []
@@ -1386,11 +1699,12 @@ def build_trade_log(
                 continue
             position_value = (entry_nav / entry_n_active) * capital_base_rs
             qty = _round_half_up(position_value / entry_price)
+            exit_actual = _actual_date(date)
             trades.append({
                 "symbol": sym, "entry_date": entry_date, "entry_price": entry_price,
-                "exit_date": date, "exit_price": exit_price, "qty": qty,
+                "exit_date": exit_actual, "exit_price": exit_price, "qty": qty,
                 "pnl_rs": qty * (exit_price - entry_price), "pnl_pct": exit_price / entry_price - 1,
-                "hold_days": (date - entry_date).days, "status": "closed",
+                "hold_days": (exit_actual - entry_date).days, "status": "closed",
             })
 
         if nav_at_date is not None:
@@ -1398,11 +1712,11 @@ def build_trade_log(
                 entry_price = monthly_prices.loc[date, sym] if sym in monthly_prices.columns else None
                 if entry_price is None or pd.isna(entry_price):
                     continue
-                open_positions[sym] = (date, entry_price, nav_at_date, n_active)
+                open_positions[sym] = (_actual_date(date), entry_price, nav_at_date, n_active)
 
         prev_holdings = new_holdings
 
-    last_date = monthly_prices.index[-1]
+    last_date = _actual_date(monthly_prices.index[-1])
     for sym, (entry_date, entry_price, entry_nav, entry_n_active) in open_positions.items():
         px_series = monthly_prices[sym].dropna() if sym in monthly_prices.columns else pd.Series(dtype=float)
         if px_series.empty:
@@ -1465,6 +1779,7 @@ def run_full_backtest(
     stoploss_pct: float = 10.0,
     max_reentries: int = 0,
     use_execution_lag: bool = False,
+    universe: str = "Nifty 500",
 ):
     """End-to-end: load data, run strategy, align to benchmark. Returns a dict.
 
@@ -1473,23 +1788,30 @@ def run_full_backtest(
     than layering on top of the other. If both are enabled, execution_lag
     is applied second and wins for any month both would have touched.
     """
-    monthly_prices = load_prices(price_col)
+    # Universe selects the price directory (data/us_stocks/ for the US
+    # indices), the matched benchmark, and -- for anything but Nifty 500 --
+    # a current-constituents snapshot restriction. The point-in-time
+    # membership calendar is Nifty 500-only, so it's skipped for every
+    # other universe (their snapshot already restricts the pool).
+    stocks_dir = stocks_dir_for_universe(universe)
+    monthly_prices = drop_incomplete_periods(load_prices(price_col, stocks_dir=stocks_dir))
     membership = None
-    if use_membership_filter:
+    if use_membership_filter and universe == "Nifty 500":
         membership = load_membership_matrix(monthly_prices.index, monthly_prices.columns)
+    allowed_symbols = None if universe == "Nifty 500" else load_universe_symbols(universe)
 
-    bench_px = load_benchmark(price_col)
+    bench_px = load_benchmark(price_col, benchmark_file=benchmark_file_for_universe(universe))
     gold_px = load_gold_series(price_col) if use_regime_filter else None
 
     strat_rets, holdings_history = run_backtest(
         monthly_prices, membership, lookback_months, skip_months, hold_months, n_stocks, min_price,
         use_exit_band, exit_band_pct,
         use_regime_filter, bench_px, gold_px, gold_entry_lookback, gold_exit_lookback,
-        weighting_mode,
+        weighting_mode, allowed_symbols=allowed_symbols,
     )
 
     if use_stoploss or use_execution_lag:
-        daily_close, daily_open = load_daily_prices(price_col)
+        daily_close, daily_open = load_daily_prices(price_col, stocks_dir)
         if use_stoploss:
             overlay = apply_stoploss(
                 monthly_prices, daily_close, daily_open, holdings_history, stoploss_pct, max_reentries
@@ -1514,4 +1836,6 @@ def run_full_backtest(
         "holdings_history": holdings_history,
         "monthly_prices": monthly_prices,
         "membership": membership,
+        "benchmark_label": benchmark_label_for_universe(universe),
+        "universe": universe,
     }
