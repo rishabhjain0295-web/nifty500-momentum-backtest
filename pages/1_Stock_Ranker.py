@@ -192,7 +192,7 @@ with st.sidebar:
     # Balance-sheet debt screen (Canada 500 only -- see app.py).
     use_debt_filter = False
     max_debt_ratio_pct = None
-    debt_metric = "Debt / Assets"
+    debt_metric = "Debt / Equity"
     debt_ratio_series = None
     if universe_label == "Canada 500":
         use_debt_filter = st.checkbox(
@@ -202,7 +202,7 @@ with st.sidebar:
         )
         if use_debt_filter:
             debt_metric = st.selectbox(
-                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=1,
             )
             max_debt_ratio_pct = st.number_input("Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0)
             debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)

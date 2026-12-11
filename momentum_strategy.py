@@ -79,7 +79,7 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
     # preserving their reproducibility).
     max_debt_ratio_pct = parameters.get("max_debt_ratio_pct") if universe == "Canada 500" else None
     debt_ratio_series = (
-        load_ca_debt_ratios(parameters.get("debt_metric") or "Debt / Assets")
+        load_ca_debt_ratios(parameters.get("debt_metric") or "Debt / Equity")
         if max_debt_ratio_pct is not None else None
     )
 

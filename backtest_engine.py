@@ -1184,7 +1184,7 @@ DEBT_METRICS: dict[str, str] = {
 }
 
 
-def load_ca_debt_ratios(metric: str = "Debt / Assets") -> pd.Series:
+def load_ca_debt_ratios(metric: str = "Debt / Equity") -> pd.Series:
     """Latest-annual debt ratio (in PERCENT) per TSX symbol from
     data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py),
     for one of DEBT_METRICS' keys. Empty Series if the file hasn't been

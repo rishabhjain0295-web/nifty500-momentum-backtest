@@ -377,7 +377,7 @@ with st.sidebar:
     # TSX primary listings only -- CDRs and names without data are exempt.
     use_debt_filter = False
     max_debt_ratio_pct = None
-    debt_metric = "Debt / Assets"
+    debt_metric = "Debt / Equity"
     debt_ratio_series = None
     if universe_label == "Canada 500":
         use_debt_filter = st.checkbox(
@@ -389,8 +389,8 @@ with st.sidebar:
         )
         if use_debt_filter:
             debt_metric = st.selectbox(
-                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
-                help="Debt / Assets = total debt / total assets (default). Definitions "
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=1,
+                help="Debt / Equity = total debt / stockholders' equity (default). Definitions "
                      "differ wildly for banks/utilities -- pick deliberately."
             )
             max_debt_ratio_pct = st.number_input(

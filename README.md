@@ -100,6 +100,10 @@ drag/bonus). CDR listings began Jan-2022; each CDR file's pre-listing portion is
 `scripts/build_synthetic_cdr_history.py`) so long-window backtests can include the
 underlyings before the CDR existed — as-if research data, **immutable once generated**
 (weekly updates only extend the actual portion), not tradable prices from that era.
+The Canada 500 strategy also applies a balance-sheet screen by default: TSX names must
+have **Debt/Equity < 20%** (latest-annual balance sheets in
+`data/fundamentals/ca_debt_ratio.csv`, 46 of 213 names pass; metric/threshold adjustable
+in the UI, CDRs exempt — see `scripts/download_ca_fundamentals.py`).
 The separate **US CDRs (CAD Hedged)** universe is those ~40 CDRs alone, benchmarked to
 XSP (iShares S&P 500 CAD-Hedged ETF, Yahoo history from 2002). Coverage of the rest of
 the S&P 500 in CAD: BMO's newer CDR program (~40 US names under Z-prefixed tickers like
