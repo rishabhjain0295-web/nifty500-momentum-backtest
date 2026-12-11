@@ -39,6 +39,7 @@ CA_HOURLY_DIR = ROOT / "data" / "ca_hourly"
 FIFTEEN_MIN_DIR = ROOT / "data" / "15min"
 THIRTY_MIN_DIR = ROOT / "data" / "30min"
 MUTUAL_FUND_DIR = ROOT / "data" / "mutual_funds"
+FUNDAMENTALS_DIR = ROOT / "data" / "fundamentals"
 MEMBERSHIP_CSV = ROOT / "data" / "nifty500_membership_calendar.csv"
 
 # data/stocks/ and data/hourly/ are too large to commit to git -- both are
@@ -1066,6 +1067,8 @@ def compute_momentum_ranking(
     max_trailing_return_pct: float | None = None,
     daily_prices_for_52w_high: pd.DataFrame | None = None,
     max_drawdown_from_52w_high_pct: float | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
 ) -> pd.Series | None:
     """Trailing lookback_months return (skipping the most recent skip_months)
     for every stock eligible as of as_of_date, sorted descending (first
@@ -1159,8 +1162,40 @@ def compute_momentum_ranking(
         high_52w = compute_52week_high(daily_prices_for_52w_high, as_of_date)
         eligible &= (last_price / high_52w) >= (1 - max_drawdown_from_52w_high_pct / 100.0)
 
+    if debt_ratio_series is not None and max_debt_ratio_pct is not None:
+        # Balance-sheet quality screen (Canada 500: latest-annual debt
+        # ratio from data/fundamentals/ca_debt_ratio.csv, in PERCENT).
+        # Symbols with no ratio on file are EXEMPT (fail-open): the file
+        # only covers TSX primary listings, so CDRs and any names Yahoo
+        # has no balance sheet for pass through unfiltered -- filtering
+        # them out would silently shrink the universe. This is a current
+        # snapshot applied across all history, like the universe lists.
+        ratios = debt_ratio_series.reindex(monthly_prices.columns)
+        eligible &= ratios.isna() | (ratios <= max_debt_ratio_pct)
+
     score = score[eligible].dropna()
     return score.sort_values(ascending=False)
+
+
+DEBT_METRICS: dict[str, str] = {
+    "Debt / Assets": "DebtAssetsPct",
+    "Debt / Equity": "DebtEquityPct",
+    "Liabilities / Assets": "LiabAssetsPct",
+}
+
+
+def load_ca_debt_ratios(metric: str = "Debt / Assets") -> pd.Series:
+    """Latest-annual debt ratio (in PERCENT) per TSX symbol from
+    data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py),
+    for one of DEBT_METRICS' keys. Empty Series if the file hasn't been
+    downloaded yet (the filter then exempts everything -- fail-open)."""
+    f = FUNDAMENTALS_DIR / "ca_debt_ratio.csv"
+    if not f.exists():
+        return pd.Series(dtype=float)
+    df = pd.read_csv(f, dtype={"Symbol": str}, keep_default_na=False)
+    col = DEBT_METRICS[metric]
+    s = pd.to_numeric(df[col], errors="coerce")
+    return pd.Series(s.values, index=df["Symbol"].str.strip()).dropna()
 
 
 def load_membership_matrix(dates: pd.DatetimeIndex, symbols: pd.Index) -> pd.DataFrame:
@@ -1202,6 +1237,8 @@ def run_backtest(
     max_trailing_return_pct: float | None = None,
     daily_prices_for_52w_high: pd.DataFrame | None = None,
     max_drawdown_from_52w_high_pct: float | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
 ) -> tuple[pd.Series, list[tuple[pd.Timestamp, list[str]]]]:
     """Returns (monthly portfolio returns, [(rebalance_date, holdings), ...]).
 
@@ -1322,6 +1359,8 @@ def run_backtest(
             max_trailing_return_pct=max_trailing_return_pct,
             daily_prices_for_52w_high=daily_prices_for_52w_high,
             max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+            debt_ratio_series=debt_ratio_series,
+            max_debt_ratio_pct=max_debt_ratio_pct,
         )
         if ranked is None or len(ranked) < n_stocks:
             continue

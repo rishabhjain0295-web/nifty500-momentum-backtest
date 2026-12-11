@@ -58,6 +58,7 @@ from leverage_engine import apply_mtf_leverage
 from streamlit_cache import (
     _save_universe_choice,
     cached_load_benchmark,
+    cached_load_ca_debt_ratios,
     cached_load_daily_prices,
     cached_load_gold,
     cached_load_membership,
@@ -371,6 +372,38 @@ with st.sidebar:
                  "52-week high today -- a genuine new high, not just close to one.",
         )
 
+    # Balance-sheet debt screen (Canada 500 only): latest-annual debt ratio
+    # from data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py).
+    # TSX primary listings only -- CDRs and names without data are exempt.
+    use_debt_filter = False
+    max_debt_ratio_pct = None
+    debt_metric = "Debt / Assets"
+    debt_ratio_series = None
+    if universe_label == "Canada 500":
+        use_debt_filter = st.checkbox(
+            "Debt-ratio filter (Canada 500)", value=True,
+            help="Excludes TSX names whose latest-annual debt ratio is at/above the "
+                 "threshold below, before ranking. CDRs and names without balance-sheet "
+                 "data are exempt (fail-open). Current snapshot applied across all "
+                 "history, like the universe lists -- not point-in-time fundamentals."
+        )
+        if use_debt_filter:
+            debt_metric = st.selectbox(
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
+                help="Debt / Assets = total debt / total assets (default). Definitions "
+                     "differ wildly for banks/utilities -- pick deliberately."
+            )
+            max_debt_ratio_pct = st.number_input(
+                "Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0,
+                help="Only names at or below this % pass (e.g. 20 = debt/assets <= 20%)."
+            )
+            debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
+            _n_pass = int((debt_ratio_series <= max_debt_ratio_pct).sum())
+            st.caption(
+                f"{_n_pass} of {len(debt_ratio_series)} TSX names with data pass "
+                f"{debt_metric} < {max_debt_ratio_pct:g}%; CDRs/no-data names are exempt."
+            )
+
     st.header("Universe & data")
     price_col = st.selectbox("Price field", ["Adj Close", "Close"], index=0)
     min_price = st.number_input(
@@ -546,6 +579,7 @@ with st.sidebar:
                     gold_exit_lookback=gold_exit_lookback, max_volatility_pct=max_volatility_pct,
                     use_risk_adjusted=use_risk_adjusted, max_trailing_return_pct=max_trailing_return_pct,
                     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+                    max_debt_ratio_pct=max_debt_ratio_pct, debt_metric=debt_metric,
                 )
                 try:
                     _, owner_key = db_public.save_strategy(name, params)
@@ -646,6 +680,8 @@ strat_rets, holdings_history = run_backtest(
     max_trailing_return_pct=max_trailing_return_pct,
     daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+    debt_ratio_series=debt_ratio_series,
+    max_debt_ratio_pct=max_debt_ratio_pct,
 )
 
 if use_stoploss or use_execution_lag:

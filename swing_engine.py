@@ -75,6 +75,8 @@ def _build_universe_calendar(
     n_stocks: int,
     min_price: float,
     allowed_symbols: set[str] | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     weakest: bool = False,
     min_start_date: pd.Timestamp | None = None,
 ) -> list[tuple[pd.Timestamp, list[str]]]:
@@ -106,7 +108,10 @@ def _build_universe_calendar(
     universe_by_period: list[tuple[pd.Timestamp, list[str]]] = []
     for i in range(min_history_months, len(monthly_dates)):
         today = monthly_dates[i]
-        ranked = compute_momentum_ranking(monthly_prices, membership, today, lookback_months, skip_months, min_price)
+        ranked = compute_momentum_ranking(
+            monthly_prices, membership, today, lookback_months, skip_months, min_price,
+            debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
+        )
         if ranked is None:
             continue
         if allowed_symbols is not None:
@@ -143,6 +148,8 @@ def run_swing_backtest(
     capital_base: float = 1_000_000.0,
     allowed_symbols: set[str] | None = None,
     min_start_date: pd.Timestamp | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     capital_mode: str = "fixed",
     compound_step_pct: float = 50.0,
 ) -> dict:
@@ -150,6 +157,7 @@ def run_swing_backtest(
     universe_by_period = _build_universe_calendar(
         monthly_prices, membership, lookback_months, skip_months, n_stocks, min_price,
         allowed_symbols=allowed_symbols, min_start_date=min_start_date,
+        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 
     empty = {
@@ -339,6 +347,8 @@ def run_ema_crossover_backtest(
     capital_base: float = 1_000_000.0,
     allowed_symbols: set[str] | None = None,
     min_start_date: pd.Timestamp | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     capital_mode: str = "fixed",
     compound_step_pct: float = 50.0,
 ) -> dict:
@@ -393,6 +403,7 @@ def run_ema_crossover_backtest(
     universe_by_period = _build_universe_calendar(
         monthly_prices, membership, lookback_months, skip_months, n_stocks, min_price,
         allowed_symbols=allowed_symbols, min_start_date=min_start_date,
+        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 
     empty = {
@@ -567,6 +578,8 @@ def run_short_ema_crossover_backtest(
     risk_reward_ratio: float = 2.0,
     allowed_symbols: set[str] | None = None,
     min_start_date: pd.Timestamp | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     capital_mode: str = "fixed",
     compound_step_pct: float = 50.0,
 ) -> dict:
@@ -657,6 +670,7 @@ def run_short_ema_crossover_backtest(
     universe_by_period = _build_universe_calendar(
         monthly_prices, membership, lookback_months, skip_months, n_stocks, min_price,
         allowed_symbols=effective_allowed, weakest=True, min_start_date=min_start_date,
+        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 
     empty_cols = ["symbol", "entry_date", "entry_price", "entry_rank", "stop_price"]
@@ -884,6 +898,8 @@ def run_orb_backtest(
     capital_base: float = 1_000_000.0,
     allowed_symbols: set[str] | None = None,
     min_start_date: pd.Timestamp | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     capital_mode: str = "fixed",
     compound_step_pct: float = 50.0,
 ) -> dict:
@@ -966,6 +982,7 @@ def run_orb_backtest(
     universe_by_period = _build_universe_calendar(
         monthly_prices, membership, lookback_months, skip_months, n_stocks, min_price,
         allowed_symbols=effective_allowed, weakest=(not is_long), min_start_date=min_start_date,
+        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 
     empty = {
@@ -1197,6 +1214,8 @@ def run_rsi_reversal_backtest(
     capital_base: float = 1_000_000.0,
     allowed_symbols: set[str] | None = None,
     min_start_date: pd.Timestamp | None = None,
+    debt_ratio_series: pd.Series | None = None,
+    max_debt_ratio_pct: float | None = None,
     capital_mode: str = "fixed",
     compound_step_pct: float = 50.0,
 ) -> dict:
@@ -1256,6 +1275,7 @@ def run_rsi_reversal_backtest(
     universe_by_period = _build_universe_calendar(
         monthly_prices, membership, lookback_months, skip_months, n_stocks, min_price,
         allowed_symbols=allowed_symbols, min_start_date=min_start_date,
+        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 
     empty = {

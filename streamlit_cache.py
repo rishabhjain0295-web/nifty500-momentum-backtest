@@ -16,6 +16,7 @@ from backtest_engine import (
     load_15min_full_ohlc,
     load_30min_upstox_full_ohlc,
     load_benchmark,
+    load_ca_debt_ratios,
     load_correction_instrument_daily,
     load_current_universe,
     load_daily_ohlc,
@@ -57,6 +58,11 @@ def cached_load_gold(price_col: str) -> pd.Series:
 @st.cache_data(show_spinner="Loading daily price history...")
 def cached_load_daily_prices(price_col: str, stocks_dir: Path = STOCKS_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
     return load_daily_prices(price_col, stocks_dir)
+
+
+@st.cache_data(show_spinner="Loading Canada debt-ratio data...")
+def cached_load_ca_debt_ratios(metric: str) -> pd.Series:
+    return load_ca_debt_ratios(metric)
 
 
 @st.cache_data(show_spinner="Loading point-in-time membership calendar...")

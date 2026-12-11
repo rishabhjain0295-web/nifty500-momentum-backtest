@@ -354,6 +354,12 @@ def refresh_universe_lists():
     print("Refreshing CA universe list (S&P/TSX Composite)...")
     import get_ca_universes
     get_ca_universes.main()
+    print("Refreshing Canada debt-ratio fundamentals (best-effort)...")
+    try:
+        import download_ca_fundamentals
+        download_ca_fundamentals.main()
+    except Exception as e:
+        print(f"  WARNING: CA fundamentals download failed, keeping previous file: {e}")
     print("Refreshing F&O eligible list...")
     import get_fno_list
     get_fno_list.main()
@@ -418,7 +424,7 @@ def reupload_ca_hourly_zip():
 def commit_and_push():
     print("Committing data/index/, data/universes/, and data/fno_stocks.csv...")
     subprocess.run(
-        ["git", "add", "data/index", "data/universes", "data/fno_stocks.csv"], check=True, cwd=ROOT,
+        ["git", "add", "data/index", "data/universes", "data/fundamentals", "data/fno_stocks.csv"], check=True, cwd=ROOT,
     )
     status = subprocess.run(
         ["git", "diff", "--cached", "--name-only"], check=True, cwd=ROOT, capture_output=True, text=True,

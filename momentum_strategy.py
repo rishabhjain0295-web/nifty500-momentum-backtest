@@ -21,6 +21,7 @@ from backtest_engine import (
     is_non_india_universe,
     is_us_universe,
     load_benchmark,
+    load_ca_debt_ratios,
     load_gold_series,
     load_membership_matrix,
     load_prices,
@@ -35,7 +36,7 @@ SAVEABLE_PARAM_KEYS = [
     "n_stocks", "min_price", "price_col", "use_membership_filter", "weighting_mode",
     "use_exit_band", "exit_band_pct", "use_regime_filter", "gold_entry_lookback",
     "gold_exit_lookback", "max_volatility_pct", "use_risk_adjusted", "max_trailing_return_pct",
-    "max_drawdown_from_52w_high_pct",
+    "max_drawdown_from_52w_high_pct", "max_debt_ratio_pct", "debt_metric",
 ]
 
 
@@ -73,6 +74,15 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         load_wide_daily_field(parameters["price_col"], stocks_dir) if max_dd_52w is not None else None
     )
 
+    # Canada 500 balance-sheet screen (only if the saved config has it on;
+    # configs saved before this filter existed have no keys -> no filter,
+    # preserving their reproducibility).
+    max_debt_ratio_pct = parameters.get("max_debt_ratio_pct") if universe == "Canada 500" else None
+    debt_ratio_series = (
+        load_ca_debt_ratios(parameters.get("debt_metric") or "Debt / Assets")
+        if max_debt_ratio_pct is not None else None
+    )
+
     _, holdings_history = run_backtest(
         monthly_prices, membership,
         parameters["lookback_months"], parameters["skip_months"], parameters["hold_months"],
@@ -86,6 +96,8 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         max_trailing_return_pct=parameters.get("max_trailing_return_pct"),
         daily_prices_for_52w_high=daily_prices_for_52w_high,
         max_drawdown_from_52w_high_pct=max_dd_52w,
+        debt_ratio_series=debt_ratio_series,
+        max_debt_ratio_pct=max_debt_ratio_pct,
     )
     # Drop the in-progress period's rebalance, if present: its date is the
     # resample calendar period-end label (e.g. Dec-31) which lies in the

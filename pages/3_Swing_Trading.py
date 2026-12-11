@@ -62,6 +62,7 @@ from leverage_engine import apply_mtf_leverage
 from streamlit_cache import (
     _save_universe_choice,
     cached_load_2h_ohlc,
+    cached_load_ca_debt_ratios,
     cached_load_15min_full_ohlc,
     cached_load_30min_upstox_full_ohlc,
     cached_load_daily_ohlc,
@@ -195,6 +196,23 @@ with st.sidebar:
     )
     if is_non_india:
         use_membership_filter = False
+    # Balance-sheet debt screen (Canada 500 only -- see app.py).
+    use_debt_filter = False
+    max_debt_ratio_pct = None
+    debt_metric = "Debt / Assets"
+    debt_ratio_series = None
+    if universe_label == "Canada 500":
+        use_debt_filter = st.checkbox(
+            "Debt-ratio filter (Canada 500)", value=True,
+            help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
+                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page."
+        )
+        if use_debt_filter:
+            debt_metric = st.selectbox(
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
+            )
+            max_debt_ratio_pct = st.number_input("Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0)
+            debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
     if is_short or is_orb_short:
         st.caption(
             "Also restricted to currently F&O-eligible stocks (~208 names) -- shorting "
@@ -638,6 +656,7 @@ if is_orb:
         orb_direction, range_minutes, max_reentries, orb_stop_mode, stop_pct,
         position_pct, capital_base, allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
         capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 elif is_short:
     fno_symbols = cached_load_fno_symbols()
@@ -652,6 +671,7 @@ elif is_short:
                 ema_fast, ema_slow, max_entries, min_stop_pct, capital_base,
                 use_target, risk_reward_ratio, allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
                 capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
             )
     else:
         with st.spinner("Running Short Momentum backtest (hourly bars, ~2-3 year window)..."):
@@ -662,6 +682,7 @@ elif is_short:
                 ema_fast, ema_slow, max_entries, min_stop_pct, capital_base,
                 use_target, risk_reward_ratio, allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
                 capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
             )
 elif is_ema:
     if timeframe.startswith("Hourly (Yahoo"):
@@ -675,6 +696,7 @@ elif is_ema:
                 ema_fast, ema_slow, risk_pct, max_position_pct, min_stop_pct, capital_base,
                 allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
                 capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
             )
     elif timeframe.startswith("Hourly (Upstox"):
         with st.spinner("Fetching 30-minute price data (first run only)..."):
@@ -687,6 +709,7 @@ elif is_ema:
                 ema_fast, ema_slow, risk_pct, max_position_pct, min_stop_pct, capital_base,
                 allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
                 capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
             )
     else:
         with st.spinner("Running EMA crossover backtest (daily bars, full history)..."):
@@ -697,6 +720,7 @@ elif is_ema:
                 ema_fast, ema_slow, risk_pct, max_position_pct, min_stop_pct, capital_base,
                 allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
                 capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
             )
 elif is_rsi:
     if timeframe.startswith("15 Min"):
@@ -720,6 +744,7 @@ elif is_rsi:
         rsi_period, rsi_threshold, risk_reward_ratio, max_hold_days, max_stop_pct, min_stop_pct,
         risk_pct, max_position_pct, capital_base, allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
         capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
     )
 else:
     daily_open, daily_high, daily_low, daily_close = cached_load_daily_ohlc(stocks_dir)
@@ -732,6 +757,7 @@ else:
             risk_pct, risk_reward_ratio, max_position_pct, capital_base,
             allowed_symbols=universe_allowed_symbols, min_start_date=min_start_date,
             capital_mode=capital_mode, compound_step_pct=compound_step_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
         )
 
 trades = result["trades"]

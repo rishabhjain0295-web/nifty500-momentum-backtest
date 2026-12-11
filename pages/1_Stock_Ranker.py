@@ -43,6 +43,7 @@ from backtest_engine import (
 )
 from streamlit_cache import (
     _save_universe_choice,
+    cached_load_ca_debt_ratios,
     cached_load_current_universe,
     cached_load_daily_prices,
     cached_load_prices,
@@ -188,6 +189,24 @@ with st.sidebar:
             help="0% = the stock must be AT OR ABOVE its prior 52-week high today (a genuine new high).",
         )
 
+    # Balance-sheet debt screen (Canada 500 only -- see app.py).
+    use_debt_filter = False
+    max_debt_ratio_pct = None
+    debt_metric = "Debt / Assets"
+    debt_ratio_series = None
+    if universe_label == "Canada 500":
+        use_debt_filter = st.checkbox(
+            "Debt-ratio filter (Canada 500)", value=True,
+            help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
+                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page."
+        )
+        if use_debt_filter:
+            debt_metric = st.selectbox(
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
+            )
+            max_debt_ratio_pct = st.number_input("Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0)
+            debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
+
     price_col = st.selectbox("Price field", ["Adj Close", "Close"], index=0)
     top_n = st.number_input("Highlight top N (buy zone)", min_value=1, max_value=100, value=10, step=1)
     exit_rank = st.number_input(
@@ -258,6 +277,7 @@ ranked = compute_momentum_ranking(
     max_trailing_return_pct=max_trailing_return_pct,
     daily_prices_for_52w_high=daily_prices_for_52w_high,
     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+            debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
 )
 used_fallback_date = False
 if custom_as_of_date is None and (ranked is None or ranked.empty) and len(monthly_prices.index) > 1:
@@ -275,6 +295,7 @@ if custom_as_of_date is None and (ranked is None or ranked.empty) and len(monthl
             max_trailing_return_pct=max_trailing_return_pct,
             daily_prices_for_52w_high=daily_prices_for_52w_high,
             max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+            debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
         )
         if candidate is not None and not candidate.empty:
             as_of_date = fallback_date

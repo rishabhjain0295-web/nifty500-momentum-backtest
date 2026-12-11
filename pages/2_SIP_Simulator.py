@@ -40,6 +40,7 @@ from leverage_engine import apply_mtf_leverage
 from sip_engine import simulate_dynamic_sip, simulate_lumpsum_on_drawdown, simulate_plain_sip
 from streamlit_cache import (
     _save_universe_choice,
+    cached_load_ca_debt_ratios,
     cached_load_daily_prices,
     cached_load_liquid,
     cached_load_membership,
@@ -144,6 +145,24 @@ with st.sidebar:
     )
     if is_non_india:
         use_membership_filter = False
+
+    # Balance-sheet debt screen (Canada 500 only -- see app.py).
+    use_debt_filter = False
+    max_debt_ratio_pct = None
+    debt_metric = "Debt / Assets"
+    debt_ratio_series = None
+    if universe_label == "Canada 500":
+        use_debt_filter = st.checkbox(
+            "Debt-ratio filter (Canada 500)", value=True,
+            help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
+                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page."
+        )
+        if use_debt_filter:
+            debt_metric = st.selectbox(
+                "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=0,
+            )
+            max_debt_ratio_pct = st.number_input("Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0)
+            debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
 
     use_custom_start = st.checkbox(
         "Custom start date", value=False,
@@ -289,6 +308,7 @@ strat_rets, holdings_history = run_backtest(
     monthly_prices, membership, lookback_months, skip_months, hold_months, n_stocks, min_price,
     use_exit_band, exit_band_pct,
     allowed_symbols=allowed_symbols,
+    debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
 )
 
 if use_execution_lag and len(strat_rets) > 0:
