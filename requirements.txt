@@ -11,3 +11,4 @@ openpyxl
 pyarrow
 jugaad-data
 psycopg2-binary
+pyotp

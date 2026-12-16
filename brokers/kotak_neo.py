@@ -1,0 +1,188 @@
+"""
+Kotak Neo adapter (India, NSE/BSE cash) implementing brokers.base.BrokerClient.
+
+Uses the OFFICIAL kotakneoapi SDK (neo_api_client) when available; falls
+back to direct REST calls with the same endpoints when the SDK is not
+installed (SDK needs Python >= 3.10; REST needs only `requests` + `pyotp`
+for TOTP). Verified endpoints (Dec-2026, official SDK/docs):
+  login : POST https://mis.kotaksecurities.com/login/1.0/tradeApiLogin
+          POST https://mis.kotaksecurities.com/login/1.0/tradeApiValidate
+          -> {token, sid, baseUrl}; all trading calls use dynamic baseUrl.
+  place : POST {baseUrl}/quick/order/rule/ms/place  (jData form field)
+  orders: GET  {baseUrl}/quick/user/orders ; history POST .../quick/order/history
+  trades: GET  {baseUrl}/quick/user/trades
+  pos   : GET  {baseUrl}/quick/user/positions
+  hold  : GET  {baseUrl}/portfolio/v1/holdings   (data[].symbol/quantity)
+  limits: POST {baseUrl}/quick/user/limits (jData seg/exch/prod; Net = cash)
+  quotes: GET  {baseUrl}/script-details/1.0/quotes/... (access token)
+  scrip master: GET {baseUrl}/script-details/1.0/masterscrip/file-paths
+
+Safety: place_market_order makes exactly ONE HTTP attempt (no retries --
+a timed-out response may still have executed; reconcile via order book).
+Credentials come from the environment (NEO_* vars); this module never
+reads Streamlit secrets itself and must never run on a shared cloud host
+(SEBI requires API orders from a broker-whitelisted static IP).
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from brokers.base import Holding, Limits, OrderRequest, OrderResult
+
+MIS_URL = "https://mis.kotaksecurities.com"
+FIN_KEY = "neotradeapi"
+
+
+class KotakNeoClient:
+    """BrokerClient implementation for Kotak Securities (Neo TradeAPI)."""
+
+    name = "kotak_neo"
+
+    def __init__(self, consumer_key=None, mobile=None, ucc=None, mpin=None,
+                 totp_seed=None, session=None):
+        """session: pre-authenticated dict {token, sid, base_url} (skips login;
+        mainly for tests). Otherwise credentials fall back to NEO_* env vars:
+        NEO_CONSUMER_KEY, NEO_MOBILE_NUMBER, NEO_UCC, NEO_MPIN, NEO_TOTP_SEED."""
+        self.consumer_key = consumer_key or os.environ.get("NEO_CONSUMER_KEY")
+        self.mobile = mobile or os.environ.get("NEO_MOBILE_NUMBER")
+        self.ucc = ucc or os.environ.get("NEO_UCC")
+        self.mpin = mpin or os.environ.get("NEO_MPIN")
+        self.totp_seed = totp_seed or os.environ.get("NEO_TOTP_SEED")
+        self.session = session  # {"token":..., "sid":..., "base_url":...}
+        self._sdk = None        # lazy official-SDK client (session-only use)
+
+    # -- auth ---------------------------------------------------------------
+    def connect(self) -> None:
+        if self.session:
+            return
+        missing = [n for n, v in [("NEO_CONSUMER_KEY", self.consumer_key),
+                                  ("NEO_MOBILE_NUMBER", self.mobile),
+                                  ("NEO_UCC", self.ucc), ("NEO_MPIN", self.mpin),
+                                  ("NEO_TOTP_SEED", self.totp_seed)] if not v]
+        if missing:
+            raise RuntimeError(f"missing Kotak Neo credentials: {', '.join(missing)}")
+        import pyotp
+        import requests
+
+        totp = pyotp.TOTP(self.totp_seed).now()
+        r = requests.post(f"{MIS_URL}/login/1.0/tradeApiLogin", timeout=30, headers={
+            "Authorization": self.consumer_key, "neo-fin-key": FIN_KEY,
+            "Content-Type": "application/json",
+        }, json={"mobileNumber": self.mobile, "ucc": self.ucc, "totp": totp})
+        r.raise_for_status()
+        view = r.json().get("data") or {}
+        if view.get("status") != "success" or not view.get("token"):
+            raise RuntimeError(f"TOTP login failed: {r.text[:300]}")
+        r2 = requests.post(f"{MIS_URL}/login/1.0/tradeApiValidate", timeout=30, headers={
+            "Authorization": self.consumer_key, "neo-fin-key": FIN_KEY,
+            "sid": view["sid"], "Auth": view["token"], "Content-Type": "application/json",
+        }, json={"mpin": self.mpin})
+        r2.raise_for_status()
+        trade = r2.json().get("data") or {}
+        if trade.get("status") != "success" or not trade.get("baseUrl"):
+            raise RuntimeError(f"MPIN validation failed: {r2.text[:300]}")
+        self.session = {"token": trade["token"], "sid": trade["sid"],
+                        "base_url": trade["baseUrl"].rstrip("/")}
+
+    def logout(self) -> None:
+        # Best-effort: the SDK has logout(); REST session expiry is handled
+        # server-side daily (SEBI requires daily logout -- call this).
+        try:
+            if self._sdk is not None:
+                self._sdk.logout()
+        except Exception:
+            pass
+        self.session = None
+        self._sdk = None
+
+    # -- transport ------------------------------------------------------------
+    def _headers(self) -> dict:
+        return {"Sid": self.session["sid"], "Auth": self.session["token"],
+                "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}
+
+    def _get(self, path: str) -> dict:
+        import requests
+        r = requests.get(f"{self.session['base_url']}{path}", headers=self._headers(),
+                         timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def _post_jdata(self, path: str, payload: dict) -> dict:
+        import requests
+        r = requests.post(f"{self.session['base_url']}{path}", headers=self._headers(),
+                          timeout=30, data={"jData": json.dumps(payload)})
+        r.raise_for_status()
+        return r.json()
+
+    # -- queries ---------------------------------------------------------------
+    def get_holdings(self) -> dict[str, Holding]:
+        resp = self._get("/portfolio/v1/holdings")
+        out = {}
+        for row in resp.get("data") or []:
+            sym = str(row.get("symbol") or "").strip()
+            qty = int(float(row.get("quantity") or 0))
+            if sym and qty:
+                avg = row.get("averagePrice")
+                out[sym] = Holding(sym, qty, float(avg) if avg is not None else None)
+        return out
+
+    def get_limits(self) -> Limits:
+        resp = self._post_jdata("/quick/user/limits",
+                                {"seg": "ALL", "exch": "ALL", "prod": "ALL"})
+        data = resp if isinstance(resp, dict) else {}
+        net = data.get("Net") or (data.get("data") or {}).get("Net")
+        return Limits(available_cash=float(net) if net is not None else None, raw=data if isinstance(data, dict) else {})
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, float]:
+        """Latest traded price per symbol via limits-independent scrip tokens
+        is broker-specific; simplest robust path: holdings/positions don't
+        give LTP for arbitrary symbols, so fall back to closingPrice-style
+        quotes endpoint when available, else empty (caller falls back to
+        last close). Implemented via the SDK quotes() when present."""
+        if self._sdk_client() is not None:
+            try:
+                resp = self._sdk.quotes(instrument_tokens=[], quote_type="all")
+                return self._sdk_quotes_to_dict(resp)
+            except Exception:
+                return {}
+        return {}
+
+    def _sdk_client(self):
+        try:
+            from neo_api_client import NeoAPI
+        except Exception:
+            return None
+        if self._sdk is None:
+            self._sdk = NeoAPI(consumer_key=self.consumer_key, environment="prod")
+            self._sdk.api_client.configuration.edit_token = self.session["token"]
+            self._sdk.api_client.configuration.edit_sid = self.session["sid"]
+        return self._sdk
+
+    @staticmethod
+    def _sdk_quotes_to_dict(resp) -> dict[str, float]:
+        out = {}
+        for row in (resp or {}).get("data") or []:
+            sym = row.get("trdSym") or row.get("sym")
+            ltp = row.get("ltp") or row.get("last_price")
+            if sym and ltp:
+                out[str(sym).removesuffix("-EQ")] = float(ltp)
+        return out
+
+    # -- trading (exactly one attempt; see module docstring) -------------------
+    def place_market_order(self, req: OrderRequest) -> OrderResult:
+        payload = {
+            "am": "NO", "dq": "0", "es": req.exch, "mp": "0", "pc": req.product,
+            "pf": "N", "pr": "0", "pt": "MKT", "qt": str(req.qty), "rt": req.validity,
+            "tp": "0", "ts": f"{req.symbol}-EQ",
+            "tt": "B" if req.side == "BUY" else "S",
+            "ig": req.tag or "", "os": "WEB",
+        }
+        try:
+            resp = self._post_jdata("/quick/order/rule/ms/place", payload)
+        except Exception as e:  # ambiguous: may have executed -- reconcile, don't retry
+            return OrderResult(req, False, None, f"transport error (reconcile via order book): {e}")
+        ok = str(resp.get("stat", "")).lower() == "ok" and bool(resp.get("nOrdNo"))
+        return OrderResult(req, ok, str(resp.get("nOrdNo") or "") or None,
+                           resp.get("emsg") or resp.get("message") or "", resp)

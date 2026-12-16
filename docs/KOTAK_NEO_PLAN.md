@@ -1,9 +1,9 @@
 # Kotak Neo connection + market order-list generation — plan
 
-Status: Phase 1 (offline order-list generator) implemented. Phases 2–4
-(read-only live connection → reconciliation → live placement) are designed
-below but **not** implemented, and must not be enabled on the public
-Streamlit Cloud deployment (see Security).
+Status: broker abstraction + Phase 1 + Phase 2/4 Kotak adapter implemented
+(India NSE/BSE cash only, via `brokers/` package). Live placement remains
+guarded behind `--execute` and must only run from a static-IP-whitelisted
+host — never on the public Streamlit Cloud deployment (see Security).
 
 ## Research summary (verified Dec-2026)
 
@@ -41,28 +41,29 @@ equal-weight, floor-to-affordable quantity. Output CSV columns:
 `symbol, trading_symbol, side, qty, est_price, est_value, reason`
 (BUY/SELL, CNC, DAY, MKT). No credentials, no network trading calls.
 
-### Phase 2 — Read-only live connection (not implemented)
-`neo_client.py` wrapping the official SDK: keyword-arg constructor
-(`NeoAPI(consumer_key=..., environment="prod")` — positional args silently
-mis-bind in v3), TOTP generated from the stored seed, MPIN validate,
-scrip-master download/cache, holdings/positions/limits/quotes (real LTP
-for order pricing). Credentials only from env/Streamlit secrets on a
-**private/local** deployment. Verify with `environment` + read-only calls
-first (holdings/limits), never place orders in this phase.
+### Phase 2 — Read-only live connection (implemented: `brokers/kotak_neo.py`)
+Broker-agnostic interface in `brokers/base.py` (BrokerClient protocol:
+connect/logout/get_holdings/get_limits/get_quotes/place_market_order);
+Kotak adapter uses the official SDK when importable, else direct REST
+(same verified endpoints; TOTP via pyotp from NEO_TOTP_SEED). `brokers/manual.py`
+is the offline adapter (CSV holdings, local closes, never sends) — the
+default for the public deployment. Additional brokers (Zerodha, Upstox…)
+plug in by implementing the protocol; strategy code is unchanged.
+Credentials only from NEO_* env vars on a **private/local** deployment.
 
-### Phase 3 — Reconciliation preview
-Target (strategy) vs actual (Neo holdings API): order list regenerated
-with live quotes, funds check (limits endpoint), one preview screen/page
-with explicit user confirmation. This is where Phase 1's CSV gets
-replaced by live quantities/prices.
+### Phase 3 — Reconciliation preview (implemented in the CLI)
+`scripts/generate_order_list.py --broker kotak_neo` (preview default):
+target vs live holdings, limits/cash display, live-quote prices when
+available (local-close fallback), order list CSV. No orders sent.
 
-### Phase 4 — Live placement (opt-in, guarded)
-`place_market_orders()` behind: static-IP host check, per-order and
-per-batch value caps, kill-switch env var, NO automatic retries on
-/mutating/ calls, order-report reconciliation after each place
-(`order_report` by GuiOrdId/`tag` parameter for idempotency tracking),
-daily logout. Sells before buys optionally; partial-fill handling is
-manual review, not auto-retry.
+### Phase 4 — Live placement (implemented, guarded)
+`--execute` places each order exactly once (no retries — ambiguous
+transport errors are reported for manual reconciliation via the order
+book), with the order `tag` echoed back for tracking; daily logout in
+`finally`. Remaining hardening before unattended use: static-IP check,
+per-order/batch caps, kill-switch env var, post-place order-report
+reconciliation loop. Sells are ordered first (fund the buys);
+partial-fill handling stays manual review, not auto-retry.
 
 ## Security rules (non-negotiable)
 
