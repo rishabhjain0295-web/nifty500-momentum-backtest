@@ -252,6 +252,7 @@ snapshot-approximated rather than event-exact.
 - `scripts/get_ca_universes.py` — re-fetch the current S&P/TSX Composite constituent list (Wikipedia) into `data/universes/tsxcomposite.csv` (the "Canada 500" universe).
 - `scripts/download_ca_data.py` — download/refresh TSX Composite stock prices in CAD (1998–present, Yahoo `.TO` with `.V` fallback, into `data/ca_stocks/`) + the TSX index level (`^GSPTSE`).
 - `scripts/build_synthetic_cdr_history.py` — prepend synthetic pre-listing hedged history to each CDR file in `data/ca_stocks/` (anchored at its listing-date price; immutable once written, fill-missing only on updates).
+- `scripts/generate_order_list.py` — offline Kotak Neo market order-list generator (target holdings vs current holdings CSV, sized at latest close); see `docs/KOTAK_NEO_PLAN.md` for the phased Neo API connection plan (live placement requires a static-IP-whitelisted host per SEBI retail-algo rules).
 - `scripts/download_etfs.py` — download/refresh the 5 India ETFs.
 - `scripts/build_membership_calendar.py` — rebuild the point-in-time membership calendar (see above).
 - `scripts/fetch_membership_snapshots.py` — refetch the Wayback Machine snapshot CSVs used to patch the post-2020 gap.
