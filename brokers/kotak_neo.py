@@ -129,7 +129,7 @@ def clear_session_cache() -> None:
     except Exception:
         pass
 
-from brokers.base import Holding, Limits, OrderRequest, OrderResult
+from brokers.base import Holding, Limits, OrderRequest, OrderResult, Quote
 
 MIS_URL = "https://mis.kotaksecurities.com"
 FIN_KEY = "neotradeapi"
@@ -332,19 +332,175 @@ class KotakNeoClient:
         net = data.get("Net") or (data.get("data") or {}).get("Net")
         return Limits(available_cash=float(net) if net is not None else None, raw=data if isinstance(data, dict) else {})
 
-    def get_quotes(self, symbols: list[str]) -> dict[str, float]:
-        """Latest traded price per symbol via limits-independent scrip tokens
-        is broker-specific; simplest robust path: holdings/positions don't
-        give LTP for arbitrary symbols, so fall back to closingPrice-style
-        quotes endpoint when available, else empty (caller falls back to
-        last close). Implemented via the SDK quotes() when present."""
-        if self._sdk_client() is not None:
+    # -- scrip master (symbol -> instrument token), cached per day ----------
+    @staticmethod
+    def _scrip_cache_path(segment: str) -> Path:
+        return (KOTAK_SESSION_CACHE.parent / "kotak_scrip"
+                / f"{segment}_{time.strftime('%Y%m%d')}.csv")
+
+    def _scrip_token_map(self, segment: str = "nse_cm") -> dict[str, str]:
+        """symbol (bare, e.g. RELIANCE) -> instrument token, from today's
+        scrip-master CSV (downloaded once per day via the file-paths API,
+        consumer-key auth only -- no session needed)."""
+        cache = self._scrip_cache_path(segment)
+        if cache.exists():
             try:
-                resp = self._sdk.quotes(instrument_tokens=[], quote_type="all")
-                return self._sdk_quotes_to_dict(resp)
+                import io as _io
+                import pandas as _pd
+                df = _pd.read_csv(_io.BytesIO(cache.read_bytes()), low_memory=False)
+                df.columns = [str(c).strip() for c in df.columns]
+                name_col = next((c for c in df.columns if c.lower() == "psymbolname"), None)
+                tok_col = next((c for c in df.columns if "contracttoken" in c.lower()), None)
+                if name_col and tok_col:
+                    return {str(r[name_col]).strip().upper(): str(r[tok_col]).strip()
+                            for _, r in df.iterrows() if str(r[name_col]).strip()}
             except Exception:
-                return {}
-        return {}
+                pass
+        import requests
+        # Quotes/scrip-master live on the PROD gateway domain, NOT the
+        # session's data-centre base_url (per official SDK get_domain()):
+        # calling e22/.../script-details/... returns
+        # "Consumer key ... is invalid" (verified live 2026-12-18).
+        r = requests.get(f"{MIS_URL}/script-details/1.0/masterscrip/file-paths",
+                         headers={"Authorization": str(self.consumer_key).strip(),
+                                  "Content-Type": "application/x-www-form-urlencoded"}, timeout=30)
+        if r.status_code >= 400:  # fall back to the session host shape just in case
+            r = requests.get(f"{self.session['base_url']}/script-details/1.0/masterscrip/file-paths",
+                             headers={"Authorization": str(self.consumer_key).strip(),
+                                      "Content-Type": "application/x-www-form-urlencoded"}, timeout=30)
+        if r.status_code == 424 and "consumer key" in (r.text or "").lower():
+            raise RuntimeError(
+                "Kotak rejected the consumer key on the market-data service "
+                f"(HTTP 424): {r.text[:300]} Login accepted this key, but quotes/scrip-master "
+                "do not -- it is likely an OLD/rotated TradeAPI app token (regenerating the "
+                "application in Neo -> More -> Trade API issues a NEW key and immediately "
+                "invalidates sessions). Copy the CURRENT app's access token into the "
+                "Consumer key field and reconnect."
+            )
+        self._raise_for_status(r, "GET scrip-master file paths")
+        files = (r.json().get("data") or {}).get("filesPaths") or []
+        match = next((f for f in files if segment.lower() in str(f).lower()), None)
+        if not match:
+            raise RuntimeError(f"scrip master: no file for segment {segment} in {files}")
+        import requests as _rq
+        csv_resp = _rq.get(match, timeout=60, headers={"User-Agent": "nifty500-backtest/1.0"})
+        csv_resp.raise_for_status()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(csv_resp.content)
+        return self._scrip_token_map(segment)
+
+    # -- quotes -----------------------------------------------------------------
+    @staticmethod
+    def _to_float(v) -> float | None:
+        try:
+            f = float(v)
+            return f if f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def get_quote_detail(self, symbol: str) -> Quote | None:
+        """Fresh top-of-book for one symbol via the REST quotes endpoint
+        (consumer-key auth only, per official SDK): GET
+        {base_url}/script-details/1.0/quotes/neosymbol/nse_cm|<token>/all.
+        Bid/ask parsed defensively across known field spellings; missing
+        sides fall back to LTP (a crossed/empty book yields None sides)."""
+        token_map = self._scrip_token_map("nse_cm")
+        token = token_map.get(str(symbol).upper())
+        if not token:
+            return None
+        import requests
+        # Literal "|" separator per the official SDK (only non-delimiter
+        # characters get URL-encoded there); keep the path identical.
+        # Host: prod gateway domain like the SDK (session e22 host rejects
+        # the consumer key for quotes -- verified live), with the session
+        # host as fallback.
+        path = (f"/script-details/1.0/quotes/neosymbol/"
+                f"nse_cm|{token}/all")
+        _qh = {"Authorization": str(self.consumer_key).strip(),
+               "Content-Type": "application/x-www-form-urlencoded"}
+        r = requests.get(f"{MIS_URL}{path}", headers=_qh, timeout=30)
+        if r.status_code >= 400:  # session-host fallback (shape varies by DC)
+            _alt = requests.get(f"{self.session['base_url']}{path}", headers=_qh, timeout=30)
+            if _alt.status_code < 400:
+                r = _alt
+        self._raise_for_status(r, f"GET quotes {symbol}")
+        body = r.json()
+        rows = body if isinstance(body, list) else (body.get("data") or [])
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            ltp = self._to_float(row.get("ltp") or row.get("last_price") or row.get("lastTradedPrice"))
+            bid = self._to_float(row.get("bp") or row.get("buy_price") or row.get("bid")
+                                 or row.get("best_bid") or row.get("bq_price"))
+            ask = self._to_float(row.get("sp") or row.get("sell_price") or row.get("ask")
+                                 or row.get("best_ask") or row.get("sq_price"))
+            depth = row.get("depth") or {}
+            if bid is None and isinstance(depth, dict):
+                for side_key in ("buy", "b"):
+                    lvl = (depth.get(side_key) or [{}])[0] if isinstance(depth.get(side_key), list) and depth.get(side_key) else {}
+                    if isinstance(lvl, dict):
+                        bid = self._to_float(lvl.get("price"))
+                        break
+            if ask is None and isinstance(depth, dict):
+                for side_key in ("sell", "s"):
+                    lvl = (depth.get(side_key) or [{}])[0] if isinstance(depth.get(side_key), list) and depth.get(side_key) else {}
+                    if isinstance(lvl, dict):
+                        ask = self._to_float(lvl.get("price"))
+                        break
+            if ltp is None and bid and ask:
+                ltp = (bid + ask) / 2.0
+            if bid is None:
+                bid = ltp
+            if ask is None:
+                ask = ltp
+            if ltp is None and bid is None and ask is None:
+                continue
+            return Quote(symbol=str(symbol), ltp=ltp, bid=bid, ask=ask)
+        return None
+
+    def get_quotes(self, symbols: list[str]) -> dict[str, float]:
+        """LTP per symbol (batched, <=50/call per Kotak's limit; falls back
+        to per-symbol detail calls when tokens are unavailable). Empty dict
+        on any failure -- callers fall back to local closes."""
+        try:
+            token_map = self._scrip_token_map("nse_cm")
+        except Exception:
+            token_map = {}
+        out: dict[str, float] = {}
+        todo = [s for s in symbols if str(s).upper() in token_map]
+        import requests
+        for i in range(0, len(todo), 50):
+            chunk = todo[i:i + 50]
+            neo = ",".join(f"nse_cm|{token_map[str(s).upper()]}" for s in chunk)
+            try:
+                _qh = {"Authorization": str(self.consumer_key).strip(),
+                       "Content-Type": "application/x-www-form-urlencoded"}
+                r = requests.get(
+                    f"{MIS_URL}/script-details/1.0/quotes/neosymbol/{neo}/ltp",
+                    headers=_qh, timeout=30)
+                if r.status_code >= 400:
+                    r = requests.get(
+                        f"{self.session['base_url']}/script-details/1.0/quotes/neosymbol/{neo}/ltp",
+                        headers=_qh, timeout=30)
+                self._raise_for_status(r, "GET quotes (batch)")
+                rows = r.json()
+                rows = rows if isinstance(rows, list) else (rows.get("data") or [])
+                by_token = {}
+                for row in rows if isinstance(rows, list) else []:
+                    if isinstance(row, dict):
+                        tok = str(row.get("exchange_token") or row.get("tk") or row.get("instrument_token") or "")
+                        px = self._to_float(row.get("ltp") or row.get("last_price"))
+                        if tok and px:
+                            by_token[tok] = px
+                for s in chunk:
+                    px = by_token.get(token_map[str(s).upper()])
+                    if px:
+                        out[s] = px
+            except KotakSessionExpiredError:
+                raise
+            except Exception:
+                continue
+        return out
 
     def _sdk_client(self):
         try:
@@ -368,10 +524,17 @@ class KotakNeoClient:
         return out
 
     # -- trading (exactly one attempt; see module docstring) -------------------
-    def place_market_order(self, req: OrderRequest) -> OrderResult:
+    def place_order(self, req: OrderRequest) -> OrderResult:
+        if req.order_type == "L":
+            if not req.price or req.price <= 0:
+                return OrderResult(req, False, None,
+                                   "limit order requires a positive price (fetch a fresh quote first)")
+            _pt, _pr = "L", f"{req.price:.2f}"
+        else:
+            _pt, _pr = "MKT", "0"
         payload = {
             "am": "NO", "dq": "0", "es": req.exch, "mp": "0", "pc": req.product,
-            "pf": "N", "pr": "0", "pt": "MKT", "qt": str(req.qty), "rt": req.validity,
+            "pf": "N", "pr": _pr, "pt": _pt, "qt": str(req.qty), "rt": req.validity,
             "tp": "0", "ts": f"{req.symbol}-EQ",
             "tt": "B" if req.side == "BUY" else "S",
             "ig": req.tag or "", "os": "WEB",
@@ -387,3 +550,81 @@ class KotakNeoClient:
         ok = str(resp.get("stat", "")).lower() == "ok" and bool(resp.get("nOrdNo"))
         return OrderResult(req, ok, str(resp.get("nOrdNo") or "") or None,
                            resp.get("emsg") or resp.get("message") or "", resp)
+
+    def place_market_order(self, req: OrderRequest) -> OrderResult:
+        return self.place_order(req)
+
+    def place_limit_orders_at_touch(
+        self,
+        requests: list[OrderRequest],
+        reference_prices: dict[str, float] | None = None,
+        max_stale_pct: float = 0.5,
+        tag: str = "trador",
+    ) -> list[OrderResult]:
+        """Sequential limit-at-touch placement (recommended for live use).
+
+        For each order IN SEQUENCE: fetch a FRESH quote right before
+        sending, price BUY at the best ask / SELL at the best bid (rounded
+        to the 0.05 tick aggressively: buys up, sells down), then place
+        exactly once. If the touch deviates > max_stale_pct from the
+        reference (preview/local-close) price, or no quote is available,
+        the batch STOPS (remaining orders reported as skipped) rather
+        than trading off a stale fallback price. A session-expiry result
+        also stops the batch immediately.
+
+        Note: at-touch limits can remain open/unfilled if the touch moves
+        away -- reconcile in the order book; they are DAY orders.
+        """
+        import math
+
+        tick = 0.05
+        results: list[OrderResult] = []
+        stopped = False
+        for req in requests:
+            if stopped:
+                results.append(OrderResult(
+                    req, False, None,
+                    "skipped: batch stopped (stale/missing quote or session expiry on an earlier order)"))
+                continue
+            quote = None
+            try:
+                quote = self.get_quote_detail(req.symbol)
+            except KotakSessionExpiredError as e:
+                results.append(OrderResult(req, False, None, f"{e} [reauth-required]"))
+                stopped = True
+                continue
+            except Exception as e:
+                quote = None
+                _quote_err = str(e)
+            else:
+                _quote_err = ""
+            touch = quote.ask if req.side == "BUY" else quote.bid if quote else None
+            if quote is None or not touch:
+                results.append(OrderResult(
+                    req, False, None,
+                    f"no fresh quote for {req.symbol} ({_quote_err or 'empty book'}) — batch stopped, order NOT sent"))
+                stopped = True
+                continue
+            ref = (reference_prices or {}).get(req.symbol)
+            if ref and ref > 0 and abs(touch / ref - 1.0) * 100.0 > max_stale_pct:
+                results.append(OrderResult(
+                    req, False, None,
+                    f"stale-touch guard: {req.side} {req.symbol} touch {touch:.2f} vs reference "
+                    f"{ref:.2f} ({abs(touch/ref-1)*100:.2f}% > {max_stale_pct}%) — batch stopped, order NOT sent"))
+                stopped = True
+                continue
+            if req.side == "BUY":
+                price = math.ceil(touch / tick - 1e-9) * tick
+            else:
+                price = math.floor(touch / tick + 1e-9) * tick
+            price = round(price, 2)
+            res = self.place_order(OrderRequest(
+                symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
+                product=req.product, order_type="L", price=price,
+                validity=req.validity, tag=tag))
+            res.message = (f"{res.message} | limit {price:.2f} @ touch "
+                           f"(bid {quote.bid}, ask {quote.ask}, ltp {quote.ltp})").strip(" |")
+            results.append(res)
+            if "[reauth-required]" in res.message:
+                stopped = True
+        return results

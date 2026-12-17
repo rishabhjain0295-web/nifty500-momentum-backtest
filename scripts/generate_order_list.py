@@ -78,6 +78,10 @@ def main() -> None:
     ap.add_argument("--holdings", default=None, help="manual broker: CSV with Symbol,Qty[,AvgPrice]")
     ap.add_argument("--execute", action="store_true",
                     help="place the orders for real (kotak_neo only; static-IP host required by SEBI rules)")
+    ap.add_argument("--limit-touch", action="store_true",
+                    help="with --execute: sequential limit-at-touch pricing (fresh quote per "
+                         "order; buys at ask, sells at bid; stops batch on stale/missing quote) "
+                         "instead of market orders")
     ap.add_argument("--out", default=str(ROOT / "data" / "order_list_latest.csv"))
     args = ap.parse_args()
 
@@ -138,10 +142,17 @@ def main() -> None:
         if args.execute:
             if args.broker == "manual":
                 raise SystemExit("--execute requires a live broker (manual never sends orders)")
-            for r in orders.itertuples():
-                res = broker.place_market_order(OrderRequest(
-                    symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador"))
-                print(f"{r.side} {r.symbol} x{r.qty}: ok={res.ok} order_id={res.order_id} {res.message}")
+            _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador")
+                     for r in orders.itertuples()]
+            if getattr(args, "limit_touch", False):
+                _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+                _results = broker.place_limit_orders_at_touch(_reqs, reference_prices=_ref, tag="trador")
+            else:
+                _results = [broker.place_market_order(q) for q in _reqs]
+            for res in _results:
+                r = res.request
+                _px = f" @ {r.price:.2f}" if r.price else ""
+                print(f"{r.side} {r.symbol} x{r.qty}{_px}: ok={res.ok} order_id={res.order_id} {res.message}")
         elif orders is not None and len(orders):
             print("Preview only. Re-run with --execute (static-IP host) to place.")
     finally:

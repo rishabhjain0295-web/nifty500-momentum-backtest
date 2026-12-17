@@ -10,8 +10,11 @@ Conventions (broker-neutral):
   trading-symbol format internally.
 - Quantities are share counts (int); prices are floats in INR.
 - Market orders only for now (CNC delivery unless overridden), matching
-  the monthly-rebalance use case. Limit/stop support can extend the
-  protocol later without breaking existing adapters.
+  the monthly-rebalance use case. Limit placement is sequential: fetch a
+  fresh quote per order immediately before sending, price buys at the
+  best ask and sells at the best bid (rounded to the 0.05 tick in the
+  aggressive direction), and stop the batch if the quote is stale or
+  missing so a local-close fallback price is never traded blindly.
 """
 from __future__ import annotations
 
@@ -32,13 +35,24 @@ class Holding:
 
 
 @dataclass
+class Quote:
+    """Live top-of-book for one symbol (prices in INR)."""
+    symbol: str
+    ltp: float | None = None
+    bid: float | None = None    # best buyer price (what a SELL can hit)
+    ask: float | None = None    # best seller price (what a BUY must pay)
+    tick_size: float = 0.05
+
+
+@dataclass
 class OrderRequest:
     symbol: str                 # bare symbol, e.g. "RELIANCE"
     side: str                   # "BUY" | "SELL"
     qty: int
     exch: str = "nse_cm"        # broker-neutral segment codes; IN adapters map as needed
     product: str = "CNC"
-    order_type: str = "MKT"
+    order_type: str = "MKT"     # "MKT" | "L" (limit; price required)
+    price: float | None = None  # limit price (required for order_type="L")
     validity: str = "DAY"
     tag: str | None = None      # caller-supplied idempotency/tracking tag
 
@@ -68,4 +82,6 @@ class BrokerClient(Protocol):
     def get_holdings(self) -> dict[str, Holding]: ...
     def get_limits(self) -> Limits: ...
     def get_quotes(self, symbols: list[str]) -> dict[str, float]: ...
+    def get_quote_detail(self, symbol: str) -> Quote | None: ...
     def place_market_order(self, req: OrderRequest) -> OrderResult: ...
+    def place_order(self, req: OrderRequest) -> OrderResult: ...

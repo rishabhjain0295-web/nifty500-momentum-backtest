@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from brokers.base import Holding, Limits, OrderRequest, OrderResult
+from brokers.base import Holding, Limits, OrderRequest, OrderResult, Quote
 
 
 class ManualBrokerClient:
@@ -50,6 +50,14 @@ class ManualBrokerClient:
     def get_quotes(self, symbols: list[str]) -> dict[str, float]:
         return {s: self.quotes[s] for s in symbols if s in self.quotes}
 
+    def get_quote_detail(self, symbol: str) -> Quote | None:
+        p = self.quotes.get(symbol)
+        return Quote(symbol=symbol, ltp=p, bid=p, ask=p) if p else None
+
     def place_market_order(self, req: OrderRequest) -> OrderResult:
+        return self.place_order(req)
+
+    def place_order(self, req: OrderRequest) -> OrderResult:
+        kind = "limit" if req.order_type == "L" else "market"
         return OrderResult(req, False, None,
-                           "manual adapter: order NOT sent (generate the list and place it in the broker app)")
+                           f"manual adapter: {kind} order NOT sent (generate the list and place it in the broker app)")

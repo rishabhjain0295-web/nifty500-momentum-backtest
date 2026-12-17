@@ -349,27 +349,45 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     else:
         st.success("Portfolio already matches the target — no orders needed.")
         return
+    order_type_choice = st.radio(
+        "Execution style",
+        ["Limit at touch (recommended)", "Market"],
+        index=0, horizontal=True,
+        help="Limit at touch: each order is priced from a FRESH quote fetched immediately "
+             "before sending (buys at best ask, sells at best bid, tick-rounded), one by "
+             "one, stopping the batch if a quote is missing or >0.5% stale vs the preview "
+             "price. Market: fire-and-forget at prevailing prices (rejected when no LTP).",
+    )
     confirm = st.checkbox(
         "I confirm this dashboard runs on my Kotak-whitelisted static-IP host, "
-        "the preview above is correct, and I want to place these MARKET orders now."
+        "the preview above is correct, and I want to place these orders now."
     )
-    if st.button("🚀 Place market orders", disabled=not confirm, width="stretch", type="primary"):
+    _btn_label = "🚀 Place limit orders at touch" if order_type_choice.startswith("Limit") else "🚀 Place market orders"
+    if st.button(_btn_label, disabled=not confirm, width="stretch", type="primary"):
+        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador")
+                 for r in orders.itertuples()]
+        if order_type_choice.startswith("Limit"):
+            _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+            _exec = client.place_limit_orders_at_touch(_reqs, reference_prices=_ref, tag="trador")
+        else:
+            _exec = [client.place_market_order(q) for q in _reqs]
         results = []
-        for r in orders.itertuples():
-            res = client.place_market_order(OrderRequest(
-                symbol=r.symbol, side=r.side, qty=int(r.qty),
-                tag="trador"))
+        for res in _exec:
+            r = res.request
             results.append({"symbol": r.symbol, "side": r.side, "qty": int(r.qty),
-                            "ok": res.ok, "order_id": res.order_id or "", "message": res.message})
-            st.write(f"{r.side} {r.symbol} x{int(r.qty)}: **{'OK' if res.ok else 'FAILED'}** "
-                     f"{res.order_id or ''} {res.message}")
+                            "price": r.price, "ok": res.ok,
+                            "order_id": res.order_id or "", "message": res.message})
+            st.write(f"{r.side} {r.symbol} x{int(r.qty)}"
+                     f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
+                     f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results
         if any("[reauth-required]" in (r["message"] or "") for r in results):
             _force_reauth("Kotak rejected the session during order placement — "
                           "reconnect (fresh TOTP+MPIN) before placing anything else. "
                           "Check the order book for any orders that did go through.")
         st.warning("Each order attempted exactly once. Reconcile fills in the Kotak order book — "
-                   "failed/ambiguous orders are NOT retried automatically. Then refresh holdings.")
+                   "failed/ambiguous orders are NOT retried automatically. Limit orders may stay "
+                   "open if the touch moves away. Then refresh holdings.")
 st.caption(
     "Cross-sectional momentum: rank stocks by trailing return, go long the top N "
     "equal-weighted, rebalance periodically."
