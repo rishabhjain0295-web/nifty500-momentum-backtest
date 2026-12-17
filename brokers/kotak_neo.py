@@ -371,11 +371,14 @@ class KotakNeoClient:
         if r.status_code == 424 and "consumer key" in (r.text or "").lower():
             raise RuntimeError(
                 "Kotak rejected the consumer key on the market-data service "
-                f"(HTTP 424): {r.text[:300]} Login accepted this key, but quotes/scrip-master "
-                "do not -- it is likely an OLD/rotated TradeAPI app token (regenerating the "
-                "application in Neo -> More -> Trade API issues a NEW key and immediately "
-                "invalidates sessions). Copy the CURRENT app's access token into the "
-                "Consumer key field and reconnect."
+                f"(HTTP 424): {r.text[:300]} Login/holdings/limits/orders accept this "
+                "key, but quotes/scrip-master reject EVERY credential variant we tried "
+                "(consumer key on both hosts, Auth/Sid, session JWT) -- this is a "
+                "key-entitlement issue on Kotak's side. If you regenerated the TradeAPI "
+                "app, paste the CURRENT app token; otherwise report 'Consumer key is "
+                "invalid' on script-details (login works) to neo.api@kotak.com. "
+                "Limit-at-touch will stop safely until quotes work; Market orders "
+                "remain available during market hours."
             )
         self._raise_for_status(r, "GET scrip-master file paths")
         files = (r.json().get("data") or {}).get("filesPaths") or []
@@ -398,14 +401,42 @@ class KotakNeoClient:
         except (TypeError, ValueError):
             return None
 
+    def _scrip_token_map_fallback(self) -> dict[str, str]:
+        """Token map without the scrip-master download, for when the
+        market-data service rejects the consumer key (live-verified:
+        'Consumer key ... is invalid' 424 on every host/header variant
+        while login/holdings/limits accept the same key).
+
+        Source: tokens extracted from our OWN holdings payload (instrumentToken
+        per held symbol) -- covers held names only. Symbols without a
+        token simply get no live quote and the touch-placement batch
+        stops safely on them."""
+        out: dict[str, str] = {}
+        try:
+            for row in (self._get("/portfolio/v1/holdings").get("data") or []):
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol") or "").strip().upper()
+                tok = row.get("instrumentToken") or row.get("instrument_token")
+                if sym and tok:
+                    out[sym] = str(tok)
+        except Exception:
+            pass
+        return out
+
     def get_quote_detail(self, symbol: str) -> Quote | None:
         """Fresh top-of-book for one symbol via the REST quotes endpoint
         (consumer-key auth only, per official SDK): GET
         {base_url}/script-details/1.0/quotes/neosymbol/nse_cm|<token>/all.
         Bid/ask parsed defensively across known field spellings; missing
         sides fall back to LTP (a crossed/empty book yields None sides)."""
-        token_map = self._scrip_token_map("nse_cm")
+        try:
+            token_map = self._scrip_token_map("nse_cm")
+        except Exception:
+            token_map = {}
         token = token_map.get(str(symbol).upper())
+        if not token:
+            token = self._scrip_token_map_fallback().get(str(symbol).upper())
         if not token:
             return None
         import requests
@@ -465,7 +496,7 @@ class KotakNeoClient:
         try:
             token_map = self._scrip_token_map("nse_cm")
         except Exception:
-            token_map = {}
+            token_map = self._scrip_token_map_fallback()
         out: dict[str, float] = {}
         todo = [s for s in symbols if str(s).upper() in token_map]
         import requests
