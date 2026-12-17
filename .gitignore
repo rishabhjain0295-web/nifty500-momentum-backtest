@@ -12,6 +12,7 @@ data/failed_hourly_symbols.txt
 __pycache__/
 *.pyc
 .streamlit/secrets.toml
+.streamlit/kotak_session.json
 secrets/
 download_log.txt
 download_historical_log.txt

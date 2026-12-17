@@ -25,9 +25,57 @@ reads Streamlit secrets itself and must never run on a shared cloud host
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
+from pathlib import Path
+
+# Same calendar day only: Kotak sessions are daily (SEBI requires daily
+# logout), so a cached session is discarded at local midnight / on logout.
+KOTAK_SESSION_CACHE = Path(__file__).resolve().parent.parent / ".streamlit" / "kotak_session.json"
+
+
+def _session_fingerprint(consumer_key: str | None, ucc: str | None, mobile: str | None) -> str:
+    raw = f"{consumer_key or ''}|{ucc or ''}|{mobile or ''}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def save_session_cache(session: dict, consumer_key=None, ucc=None, mobile=None) -> None:
+    """Persist a validated session for same-day reuse across app reruns/restarts."""
+    try:
+        KOTAK_SESSION_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            **session,
+            "_saved_date": time.strftime("%Y-%m-%d"),
+            "_fingerprint": _session_fingerprint(consumer_key, ucc, mobile),
+        }
+        KOTAK_SESSION_CACHE.write_text(json.dumps(payload))
+    except Exception:
+        pass  # cache is best-effort; in-memory session still works
+
+
+def load_session_cache(consumer_key=None, ucc=None, mobile=None) -> dict | None:
+    """Return today's cached session if it matches these credentials, else None."""
+    try:
+        if not KOTAK_SESSION_CACHE.exists():
+            return None
+        payload = json.loads(KOTAK_SESSION_CACHE.read_text())
+        if payload.get("_saved_date") != time.strftime("%Y-%m-%d"):
+            return None
+        if payload.get("_fingerprint") != _session_fingerprint(consumer_key, ucc, mobile):
+            return None
+        return {"token": payload["token"], "sid": payload["sid"],
+                "base_url": payload["base_url"]}
+    except Exception:
+        return None
+
+
+def clear_session_cache() -> None:
+    try:
+        KOTAK_SESSION_CACHE.unlink()
+    except Exception:
+        pass
 
 from brokers.base import Holding, Limits, OrderRequest, OrderResult
 
@@ -56,6 +104,12 @@ class KotakNeoClient:
     # -- auth ---------------------------------------------------------------
     def connect(self) -> None:
         if self.session:
+            return
+        # Same-day reuse: if a validated session for these credentials was
+        # cached earlier today, adopt it without a fresh TOTP+MPIN login.
+        cached = load_session_cache(self.consumer_key, self.ucc, self.mobile)
+        if cached:
+            self.session = cached
             return
         missing = [n for n, v in [("NEO_CONSUMER_KEY", self.consumer_key),
                                   ("NEO_MOBILE_NUMBER", self.mobile),
@@ -121,6 +175,7 @@ class KotakNeoClient:
             raise RuntimeError(f"MPIN validation failed: {r2.text[:300]}")
         self.session = {"token": trade["token"], "sid": trade["sid"],
                         "base_url": trade["baseUrl"].rstrip("/")}
+        save_session_cache(self.session, _ck, _ucc, _mobile)
 
     def logout(self) -> None:
         # Best-effort: the SDK has logout(); REST session expiry is handled
@@ -132,24 +187,40 @@ class KotakNeoClient:
             pass
         self.session = None
         self._sdk = None
+        clear_session_cache()
 
     # -- transport ------------------------------------------------------------
     def _headers(self) -> dict:
         return {"Sid": self.session["sid"], "Auth": self.session["token"],
                 "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}
 
-    def _get(self, path: str) -> dict:
+    def _raise_for_status(self, r, what: str) -> None:
+        """Raise with Kotak's response body (not just the status line), so
+        424s and friends are diagnosable from the UI."""
+        if r.status_code >= 400:
+            raise RuntimeError(f"{what} failed (HTTP {r.status_code}): {r.text[:500]}")
+
+    def _get(self, path: str, retry_424: bool = True) -> dict:
         import requests
         r = requests.get(f"{self.session['base_url']}{path}", headers=self._headers(),
                          timeout=30)
-        r.raise_for_status()
+        # 424 Failed Dependency is Kotak's documented transient upstream
+        # failure on the session's data-centre host -- one retry after a
+        # short pause; reads are idempotent so this is safe.
+        if r.status_code == 424 and retry_424:
+            time.sleep(3)
+            return self._get(path, retry_424=False)
+        self._raise_for_status(r, f"GET {path}")
         return r.json()
 
-    def _post_jdata(self, path: str, payload: dict) -> dict:
+    def _post_jdata(self, path: str, payload: dict, retry_424: bool = True) -> dict:
         import requests
         r = requests.post(f"{self.session['base_url']}{path}", headers=self._headers(),
                           timeout=30, data={"jData": json.dumps(payload)})
-        r.raise_for_status()
+        if r.status_code == 424 and retry_424:
+            time.sleep(3)
+            return self._post_jdata(path, payload, retry_424=False)
+        self._raise_for_status(r, f"POST {path}")
         return r.json()
 
     # -- queries ---------------------------------------------------------------
