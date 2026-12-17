@@ -6,10 +6,18 @@ completed rebalance) against current holdings and size the BUY/SELL
 market orders (CNC, DAY) needed to move from one to the other, priced at
 the latest available raw close per symbol.
 
-Sizing: equal weight (target value = capital / n_target per name);
-target quantity = floor(target_value / price) -- never spend more than
-the equal-weight slice. Orders with zero delta are omitted. Est. values
-let the caller check sells-fund-buys before placing anything live.
+Sizing: equal weight (target value = capital / n_priced_targets per name
+-- i.e. the equal weight is computed AFTER upstream filters (universe /
+debt screen / min-price) have reduced the eligible set, so surviving
+names absorb the full capital equally); target quantity =
+floor(target_value / price) -- never spend more than the equal-weight
+slice. Orders with zero delta are omitted. Est. values let the caller
+check sells-fund-buys before placing anything live.
+
+`weightage_pct` per row = the symbol's TARGET portfolio weight after the
+order (target_qty * price / capital * 100): ~100/n_priced_targets for
+buys/new names (slightly under due to floor sizing), the reduced target
+weight for decreases, and 0.00 for full exits.
 """
 from __future__ import annotations
 
@@ -44,7 +52,7 @@ def build_order_list(
         Equal-weight slices are computed over the priced targets only.
     """
     cols = ["symbol", "trading_symbol", "side", "qty",
-            "est_price", "est_value", "reason"]
+            "est_price", "est_value", "weightage_pct", "reason"]
     if not target_symbols:
         empty = pd.DataFrame(columns=cols)
         return (empty, []) if return_unpriced else empty
@@ -102,6 +110,11 @@ def build_order_list(
             side, qty = "SELL", held
             reason = "EXIT-UNPRICED"
             est_price, est_value = 0.0, 0.0
+        if sym in priced_set:
+            _tq = int(per_name_value // float(raw_price))  # type: ignore[arg-type]
+            weightage_pct = round(_tq * float(raw_price) / capital * 100.0, 2) if capital else 0.0
+        else:
+            weightage_pct = 0.0  # full exit (or unpriced exit): target weight zero
         rows.append({
             "symbol": sym,
             # Kotak Neo trading symbol convention (scrip master): <SYM>-EQ
@@ -110,6 +123,7 @@ def build_order_list(
             "qty": qty,
             "est_price": est_price,
             "est_value": est_value,
+            "weightage_pct": weightage_pct,
             "reason": reason,
         })
     df = pd.DataFrame(rows, columns=cols)

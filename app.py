@@ -338,6 +338,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             orders.style.format({
                 "est_price": f"{_ccy} {{:,.2f}}",
                 "est_value": f"{_ccy} {{:,.0f}}",
+                "weightage_pct": "{:.2f}%",
                 "qty": "{:,}",
             }),
             hide_index=True, width="stretch", height=340,
@@ -357,7 +358,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         for r in orders.itertuples():
             res = client.place_market_order(OrderRequest(
                 symbol=r.symbol, side=r.side, qty=int(r.qty),
-                tag=f"nifty500-{preview['asof'].date()}"))
+                tag="trador"))
             results.append({"symbol": r.symbol, "side": r.side, "qty": int(r.qty),
                             "ok": res.ok, "order_id": res.order_id or "", "message": res.message})
             st.write(f"{r.side} {r.symbol} x{int(r.qty)}: **{'OK' if res.ok else 'FAILED'}** "

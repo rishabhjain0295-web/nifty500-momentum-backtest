@@ -140,7 +140,7 @@ def main() -> None:
                 raise SystemExit("--execute requires a live broker (manual never sends orders)")
             for r in orders.itertuples():
                 res = broker.place_market_order(OrderRequest(
-                    symbol=r.symbol, side=r.side, qty=int(r.qty)))
+                    symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador"))
                 print(f"{r.side} {r.symbol} x{r.qty}: ok={res.ok} order_id={res.order_id} {res.message}")
         elif orders is not None and len(orders):
             print("Preview only. Re-run with --execute (static-IP host) to place.")
