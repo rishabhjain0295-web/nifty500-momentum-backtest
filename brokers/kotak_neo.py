@@ -84,7 +84,9 @@ class KotakNeoClient:
             ) from e
         # Normalize the identity fields the way Kotak expects them: mobile
         # with country code and no spaces, UCC uppercase, consumer key trimmed.
-        _mobile = "".join(str(self.mobile).split())
+        _raw_mobile = str(self.mobile)
+        _digits = "".join(ch for ch in _raw_mobile if ch.isdigit())
+        _mobile = ("+" + _digits) if _raw_mobile.strip().startswith("+") else _digits
         if _mobile and not _mobile.startswith("+"):
             _mobile = "+91" + _mobile.lstrip("0") if _mobile.isdigit() else _mobile
         _ucc = str(self.ucc).strip().upper()
