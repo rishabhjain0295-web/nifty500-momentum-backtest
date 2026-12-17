@@ -82,19 +82,38 @@ class KotakNeoClient:
                 "rotating 6-digit code. Check for stray characters, then retry. "
                 f"({type(e).__name__}: {e})"
             ) from e
+        # Normalize the identity fields the way Kotak expects them: mobile
+        # with country code and no spaces, UCC uppercase, consumer key trimmed.
+        _mobile = "".join(str(self.mobile).split())
+        if _mobile and not _mobile.startswith("+"):
+            _mobile = "+91" + _mobile.lstrip("0") if _mobile.isdigit() else _mobile
+        _ucc = str(self.ucc).strip().upper()
+        _ck = str(self.consumer_key).strip()
         r = requests.post(f"{MIS_URL}/login/1.0/tradeApiLogin", timeout=30, headers={
-            "Authorization": self.consumer_key, "neo-fin-key": FIN_KEY,
+            "Authorization": _ck, "neo-fin-key": FIN_KEY,
             "Content-Type": "application/json",
-        }, json={"mobileNumber": self.mobile, "ucc": self.ucc, "totp": totp})
-        r.raise_for_status()
+        }, json={"mobileNumber": _mobile, "ucc": _ucc, "totp": totp})
+        if r.status_code >= 400:
+            # Surface Kotak's own message -- raise_for_status alone hides it.
+            raise RuntimeError(
+                f"TOTP login rejected (HTTP {r.status_code}): {r.text[:400]} "
+                "Check: consumer key = plain access token from Neo -> More -> Trade API "
+                "(no 'Bearer ' prefix); mobile with +91 and no spaces; UCC is the "
+                "5-char client code; TOTP seed is the setup key (not a 6-digit code) "
+                "and device/server clock is synced (codes rotate every 30s)."
+            )
         view = r.json().get("data") or {}
         if view.get("status") != "success" or not view.get("token"):
             raise RuntimeError(f"TOTP login failed: {r.text[:300]}")
         r2 = requests.post(f"{MIS_URL}/login/1.0/tradeApiValidate", timeout=30, headers={
-            "Authorization": self.consumer_key, "neo-fin-key": FIN_KEY,
+            "Authorization": _ck, "neo-fin-key": FIN_KEY,
             "sid": view["sid"], "Auth": view["token"], "Content-Type": "application/json",
-        }, json={"mpin": self.mpin})
-        r2.raise_for_status()
+        }, json={"mpin": str(self.mpin).strip()})
+        if r2.status_code >= 400:
+            raise RuntimeError(
+                f"MPIN validation rejected (HTTP {r2.status_code}): {r2.text[:400]} "
+                "Check the 6-digit MPIN and retry with a fresh session."
+            )
         trade = r2.json().get("data") or {}
         if trade.get("status") != "success" or not trade.get("baseUrl"):
             raise RuntimeError(f"MPIN validation failed: {r2.text[:300]}")
