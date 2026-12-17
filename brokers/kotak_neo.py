@@ -66,7 +66,22 @@ class KotakNeoClient:
         import pyotp
         import requests
 
-        totp = pyotp.TOTP(self.totp_seed).now()
+        # Normalize the seed before handing it to pyotp: authenticator setup
+        # screens often show it grouped with spaces/hyphens, and pasted values
+        # may carry newlines or lowercase. pyotp is strict ("Non-base32 digit
+        # found" on spaces, "Incorrect padding" on stray '='). Strip
+        # whitespace/hyphens, uppercase, drop trailing padding, re-pad.
+        _seed = "".join(str(self.totp_seed).split()).replace("-", "").upper().rstrip("=")
+        _seed += "=" * (-len(_seed) % 8)
+        try:
+            totp = pyotp.TOTP(_seed).now()
+        except Exception as e:
+            raise RuntimeError(
+                "Invalid TOTP secret seed: expected the long base32 setup key shown at "
+                "Kotak TOTP Registration (letters/digits, usually 16+ chars) -- not the "
+                "rotating 6-digit code. Check for stray characters, then retry. "
+                f"({type(e).__name__}: {e})"
+            ) from e
         r = requests.post(f"{MIS_URL}/login/1.0/tradeApiLogin", timeout=30, headers={
             "Authorization": self.consumer_key, "neo-fin-key": FIN_KEY,
             "Content-Type": "application/json",
