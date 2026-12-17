@@ -103,42 +103,126 @@ st.title(f"{_universe_for_title} Momentum Backtest")
 def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     """Connect-to-Kotak + preview + execute flow (India universes only).
 
-    Credentials are asked HERE (the popup): consumer key, mobile, UCC,
-    TOTP seed, MPIN -- prefilled from NEO_* env / local [kotak_neo] secrets
-    when present, never persisted beyond this browser session. Two-step:
-    entering credentials + Connect establishes today's session; the
-    preview then diffs target vs LIVE holdings; execution needs the
-    explicit static-IP confirmation. Requires this host's public IP
-    whitelisted with Kotak (More -> Trade API -> Add IP)."""
+    Credentials are asked HERE (the popup) and remembered in this browser
+    session (st.session_state["kotak_creds"]) so a failed login/expired
+    session never makes the user retype them -- on auth failure the dialog
+    restores the entered values, shows the error, and requires a fresh
+    Connect (re-auth). Initial prefill also honours NEO_* env / local
+    [kotak_neo] secrets. Two-step: entering credentials + Connect
+    establishes today's session; the preview then diffs target vs LIVE
+    holdings; execution needs the explicit static-IP confirmation.
+    Requires this host's public IP whitelisted with Kotak
+    (More -> Trade API -> Add IP)."""
+    from brokers.kotak_neo import (
+        KotakSessionExpiredError,
+        clear_session_cache,
+        load_creds_cache,
+        load_session_cache,
+        save_creds_cache,
+    )
+
     st.caption(
         "Target = current holdings above (after the last completed rebalance). "
-        "Credentials stay in this session only. This host's public IP must be "
-        "whitelisted in Kotak Neo -> More -> Trade API -> Add IP, and the "
-        "session is created from this IP (SEBI static-IP rule)."
+        "Entered credentials are saved on this host (gitignored, 0600) and "
+        "restored when you reopen this dialog; a valid same-day session is "
+        "restored too — re-authentication is only required when Kotak "
+        "rejects it. This host's public IP must be whitelisted in Kotak Neo "
+        "-> More -> Trade API -> Add IP (session is bound to that IP)."
     )
+
+    def _force_reauth(message: str) -> None:
+        """Discard the dead session (memory + today-cache) and bounce back
+        to the credential form, with the entered values restored."""
+        _c = st.session_state.pop("kotak_client", None)
+        try:
+            if _c is not None:
+                _c.session = None
+        except Exception:
+            pass
+        clear_session_cache()
+        st.session_state.pop("kotak_preview", None)
+        st.session_state["kotak_auth_error"] = message
+        st.rerun()
+
     client = st.session_state.get("kotak_client")
     if client is None:
+        # Restore-first: if a validated same-day session exists on disk for
+        # the remembered/persisted credentials, adopt it (validated with a
+        # live holdings call) instead of forcing a fresh TOTP+MPIN login.
+        # _saved merges browser-session creds over the on-disk creds file.
+        _disk_creds = load_creds_cache()
+        _saved = {**_disk_creds, **(st.session_state.get("kotak_creds") or {})}
         _secrets = {}
         try:
             _secrets = dict(st.secrets.get("kotak_neo", {}))
         except Exception:
             pass
+
+        def _prefill(env_key):
+            # Last entered (session/disk) values win over env/secrets defaults.
+            return str(_saved.get(env_key) or _secrets.get(env_key) or "")
+
+        _restored_session = load_session_cache(
+            _prefill("NEO_CONSUMER_KEY"), _prefill("NEO_UCC"), _prefill("NEO_MOBILE_NUMBER"))
+        if _restored_session:
+            try:
+                _restored = get_broker(
+                    "kotak_neo",
+                    consumer_key=_prefill("NEO_CONSUMER_KEY"),
+                    mobile=_prefill("NEO_MOBILE_NUMBER"),
+                    ucc=_prefill("NEO_UCC"),
+                    mpin=_prefill("NEO_MPIN"),
+                    totp_seed=_prefill("NEO_TOTP_SEED"),
+                    session=_restored_session,
+                )
+                _restored.get_holdings()  # validation call (empty demat -> {} is fine)
+                st.session_state["kotak_client"] = _restored
+                st.session_state["kotak_creds"] = _saved
+                st.rerun()
+            except KotakSessionExpiredError as _exp:
+                clear_session_cache()
+                st.session_state["kotak_auth_error"] = (
+                    f"Saved session was rejected — please re-authenticate. {_exp}")
+            except Exception:
+                # Transient/other failure validating the saved session:
+                # keep the file (a later retry may succeed) but fall through
+                # to the credential form with values restored.
+                st.caption("Could not validate the saved session just now — reconnect below if needed.")
+        client = st.session_state.get("kotak_client")
+    if client is None:
+
+        if st.session_state.get("kotak_auth_error"):
+            st.error(st.session_state.pop("kotak_auth_error"))
+            st.caption("Your entered details have been restored below — fix what's needed and Connect again (re-auth).")
         with st.form("kotak_connect_form"):
             consumer_key = st.text_input(
-                "Consumer key (access token)", value=str(_secrets.get("NEO_CONSUMER_KEY", "")),
+                "Consumer key (access token)", value=_prefill("NEO_CONSUMER_KEY"),
                 type="password",
                 help="Neo app/web -> More -> Trade API -> API Dashboard -> Create Application.")
-            mobile = st.text_input("Registered mobile (+91...)", value=str(_secrets.get("NEO_MOBILE_NUMBER", "")))
-            ucc = st.text_input("UCC / client code", value=str(_secrets.get("NEO_UCC", "")),
+            mobile = st.text_input("Registered mobile (+91...)", value=_prefill("NEO_MOBILE_NUMBER"))
+            ucc = st.text_input("UCC / client code", value=_prefill("NEO_UCC"),
                                 help="5-char client code (Profile section in the Neo app).")
             totp_seed = st.text_input(
-                "TOTP secret seed", value=str(_secrets.get("NEO_TOTP_SEED", "")), type="password",
+                "TOTP secret seed", value=_prefill("NEO_TOTP_SEED"), type="password",
                 help="The setup key shown when you registered TOTP with Google Authenticator "
                      "(not the rotating 6-digit codes).")
-            mpin = st.text_input("MPIN (6-digit trading PIN)", value=str(_secrets.get("NEO_MPIN", "")),
+            mpin = st.text_input("MPIN (6-digit trading PIN)", value=_prefill("NEO_MPIN"),
                                  type="password")
             submitted = st.form_submit_button("Connect to Kotak Neo")
         if submitted:
+            # Remember exactly what was entered BEFORE attempting auth, so
+            # any failure (400/401/wrong field) restores it for correction
+            # instead of forcing a full retype -- in this browser session
+            # AND on disk (0600), surviving app restarts too.
+            _entered = {
+                "NEO_CONSUMER_KEY": consumer_key.strip(),
+                "NEO_MOBILE_NUMBER": mobile.strip(),
+                "NEO_UCC": ucc.strip(),
+                "NEO_TOTP_SEED": totp_seed.strip(),
+                "NEO_MPIN": mpin.strip(),
+            }
+            st.session_state["kotak_creds"] = _entered
+            save_creds_cache(_entered)
             try:
                 client = get_broker(
                     "kotak_neo", consumer_key=consumer_key.strip(), mobile=mobile.strip(),
@@ -150,7 +234,8 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 st.success("Connected. Session valid for today only.")
                 st.rerun()
             except Exception as e:
-                st.error(f"Connect failed: {e}")
+                st.session_state["kotak_auth_error"] = f"Connect failed: {e}"
+                st.rerun()
         return
 
     # Connected: preview against live holdings, then guarded execution.
@@ -175,12 +260,23 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
                 live_q = {s: float(last_c[s]) for s in all_syms if s in last_c}
             orders = build_order_list(target, current, live_q, float(capital))
-            limits = client.get_limits()
+            # Limits/cash display is best-effort: a limits failure (other
+            # than an expired session, handled below) must not abort an
+            # otherwise-ready preview.
+            try:
+                limits = client.get_limits()
+            except KotakSessionExpiredError:
+                raise
+            except Exception as _lim_e:
+                st.warning(f"Could not fetch available cash/limits ({_lim_e}) — preview continues without it.")
+                limits = None
             st.session_state["kotak_preview"] = {
                 "orders": orders, "target": target, "asof": asof_date,
-                "cash": limits.available_cash,
+                "cash": limits.available_cash if limits is not None else None,
             }
             st.rerun()
+        except KotakSessionExpiredError as e:
+            _force_reauth(f"Session expired/rejected — please reconnect. {e}")
         except Exception as e:
             st.error(f"Preview failed: {e}")
             return
@@ -219,6 +315,10 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             st.write(f"{r.side} {r.symbol} x{int(r.qty)}: **{'OK' if res.ok else 'FAILED'}** "
                      f"{res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results
+        if any("[reauth-required]" in (r["message"] or "") for r in results):
+            _force_reauth("Kotak rejected the session during order placement — "
+                          "reconnect (fresh TOTP+MPIN) before placing anything else. "
+                          "Check the order book for any orders that did go through.")
         st.warning("Each order attempted exactly once. Reconcile fills in the Kotak order book — "
                    "failed/ambiguous orders are NOT retried automatically. Then refresh holdings.")
 st.caption(

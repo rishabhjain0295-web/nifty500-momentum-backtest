@@ -34,10 +34,62 @@ from pathlib import Path
 # Same calendar day only: Kotak sessions are daily (SEBI requires daily
 # logout), so a cached session is discarded at local midnight / on logout.
 KOTAK_SESSION_CACHE = Path(__file__).resolve().parent.parent / ".streamlit" / "kotak_session.json"
+# Entered credentials are persisted locally (0600, gitignored) so reopening
+# the dialog -- or restarting the app -- restores them instead of forcing a
+# retype. They never leave this host.
+KOTAK_CREDS_CACHE = Path(__file__).resolve().parent.parent / ".streamlit" / "kotak_creds.json"
+_CRED_KEYS = ("NEO_CONSUMER_KEY", "NEO_MOBILE_NUMBER", "NEO_UCC", "NEO_TOTP_SEED", "NEO_MPIN")
+
+
+def save_creds_cache(creds: dict) -> None:
+    """Persist entered credentials (0600) for restore across reruns/restarts."""
+    try:
+        KOTAK_CREDS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: str(creds.get(k) or "") for k in _CRED_KEYS}
+        KOTAK_CREDS_CACHE.write_text(json.dumps(payload))
+        try:
+            os.chmod(KOTAK_CREDS_CACHE, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass  # best-effort; session_state copy still works
+
+
+def load_creds_cache() -> dict:
+    """Return persisted credentials (possibly empty) for form prefill."""
+    try:
+        if not KOTAK_CREDS_CACHE.exists():
+            return {}
+        payload = json.loads(KOTAK_CREDS_CACHE.read_text())
+        return {k: str(payload.get(k) or "") for k in _CRED_KEYS}
+    except Exception:
+        return {}
+
+
+def _normalize_identity(consumer_key=None, ucc=None, mobile=None) -> tuple[str, str, str]:
+    """Canonical identity tuple used for the session fingerprint.
+
+    CRITICAL: save and load must normalize identically. connect() saves
+    with already-normalized values (trimmed key, uppercased UCC, digits-only
+    +91 mobile) while a later restore may pass raw form input
+    ('ab123', '+91 98765-43210') -- without this shared normalization the
+    fingerprint mismatches and the valid same-day session is never adopted.
+    """
+    raw_mobile = str(mobile or "")
+    digits = "".join(ch for ch in raw_mobile if ch.isdigit())
+    if raw_mobile.strip().startswith("+"):
+        norm_mobile = "+" + digits
+    elif digits:
+        norm_mobile = "+91" + digits.lstrip("0")
+    else:
+        norm_mobile = ""
+    return (str(consumer_key or "").strip(),
+            str(ucc or "").strip().upper(),
+            norm_mobile)
 
 
 def _session_fingerprint(consumer_key: str | None, ucc: str | None, mobile: str | None) -> str:
-    raw = f"{consumer_key or ''}|{ucc or ''}|{mobile or ''}"
+    raw = "|".join(_normalize_identity(consumer_key, ucc, mobile))
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -81,6 +133,12 @@ from brokers.base import Holding, Limits, OrderRequest, OrderResult
 
 MIS_URL = "https://mis.kotaksecurities.com"
 FIN_KEY = "neotradeapi"
+
+
+class KotakSessionExpiredError(RuntimeError):
+    """The saved/current session was rejected (expired, logged out elsewhere,
+    or bound to a different IP). Callers should discard the session and
+    require a fresh TOTP+MPIN login instead of retrying the same call."""
 
 
 class KotakNeoClient:
@@ -138,13 +196,9 @@ class KotakNeoClient:
             ) from e
         # Normalize the identity fields the way Kotak expects them: mobile
         # with country code and no spaces, UCC uppercase, consumer key trimmed.
-        _raw_mobile = str(self.mobile)
-        _digits = "".join(ch for ch in _raw_mobile if ch.isdigit())
-        _mobile = ("+" + _digits) if _raw_mobile.strip().startswith("+") else _digits
-        if _mobile and not _mobile.startswith("+"):
-            _mobile = "+91" + _mobile.lstrip("0") if _mobile.isdigit() else _mobile
-        _ucc = str(self.ucc).strip().upper()
-        _ck = str(self.consumer_key).strip()
+        # Shared normalization with the session fingerprint (see
+        # _normalize_identity) so save/load fingerprints always agree.
+        _ck, _ucc, _mobile = _normalize_identity(self.consumer_key, self.ucc, self.mobile)
         r = requests.post(f"{MIS_URL}/login/1.0/tradeApiLogin", timeout=30, headers={
             "Authorization": _ck, "neo-fin-key": FIN_KEY,
             "Content-Type": "application/json",
@@ -196,9 +250,18 @@ class KotakNeoClient:
 
     def _raise_for_status(self, r, what: str) -> None:
         """Raise with Kotak's response body (not just the status line), so
-        424s and friends are diagnosable from the UI."""
+        424s and friends are diagnosable from the UI. Auth failures (401 /
+        'invalid session' / 'session ip doesnt match') raise
+        KotakSessionExpiredError so callers can demand re-authentication
+        instead of surfacing a dead session as a generic HTTP error."""
         if r.status_code >= 400:
-            raise RuntimeError(f"{what} failed (HTTP {r.status_code}): {r.text[:500]}")
+            body = (r.text or "")[:500]
+            lowered = body.lower()
+            if r.status_code == 401 or "invalid session" in lowered or "session ip" in lowered:
+                raise KotakSessionExpiredError(
+                    f"{what} failed (HTTP {r.status_code}, session expired/invalid): {body}"
+                )
+            raise RuntimeError(f"{what} failed (HTTP {r.status_code}): {body}")
 
     def _get(self, path: str, retry_424: bool = True) -> dict:
         import requests
@@ -225,13 +288,33 @@ class KotakNeoClient:
 
     # -- queries ---------------------------------------------------------------
     def get_holdings(self) -> dict[str, Holding]:
-        resp = self._get("/portfolio/v1/holdings")
+        try:
+            resp = self._get("/portfolio/v1/holdings")
+        except KotakSessionExpiredError:
+            raise
+        except RuntimeError as e:
+            # Kotak reports HTTP 424 with "No holdings found for this client
+            # <UCC>" when the demat is simply empty -- that is a valid empty
+            # portfolio (preview = buy the whole target from flat), not a
+            # failure. Verified live 2026-12-18.
+            if "no holdings found" in str(e).lower():
+                return {}
+            raise
+        rows = resp.get("data") or []
+        if isinstance(rows, dict):  # defensive: some shapes nest the list
+            rows = rows.get("holdings") or rows.get("data") or []
         out = {}
-        for row in resp.get("data") or []:
-            sym = str(row.get("symbol") or "").strip()
-            qty = int(float(row.get("quantity") or 0))
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or row.get("tradingSymbol") or "").strip()
+            qty_raw = row.get("quantity", row.get("qty", 0))
+            try:
+                qty = int(float(qty_raw or 0))
+            except (TypeError, ValueError):
+                continue
             if sym and qty:
-                avg = row.get("averagePrice")
+                avg = row.get("averagePrice", row.get("avgPrice"))
                 out[sym] = Holding(sym, qty, float(avg) if avg is not None else None)
         return out
 
@@ -288,6 +371,10 @@ class KotakNeoClient:
         }
         try:
             resp = self._post_jdata("/quick/order/rule/ms/place", payload)
+        except KotakSessionExpiredError as e:
+            # Session was rejected before any order could be acked -- not
+            # ambiguous execution; surface it so the caller forces re-auth.
+            return OrderResult(req, False, None, f"{e} [reauth-required]")
         except Exception as e:  # ambiguous: may have executed -- reconcile, don't retry
             return OrderResult(req, False, None, f"transport error (reconcile via order book): {e}")
         ok = str(resp.get("stat", "")).lower() == "ok" and bool(resp.get("nOrdNo"))

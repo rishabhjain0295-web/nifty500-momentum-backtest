@@ -13,6 +13,7 @@ __pycache__/
 *.pyc
 .streamlit/secrets.toml
 .streamlit/kotak_session.json
+.streamlit/kotak_creds.json
 secrets/
 download_log.txt
 download_historical_log.txt
