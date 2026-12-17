@@ -39,6 +39,7 @@ from backtest_engine import (
     benchmark_file_for_universe,
     benchmark_label_for_universe,
     build_trade_log,
+    load_wide_daily_field,
     drop_incomplete_periods,
     ensure_mutual_fund_data,
     ensure_stock_data,
@@ -54,7 +55,10 @@ from backtest_engine import (
     yearly_table,
 )
 import db_public
+from brokers import get_broker
+from brokers.base import OrderRequest
 from leverage_engine import apply_mtf_leverage
+from order_list_engine import build_order_list
 from streamlit_cache import (
     _save_universe_choice,
     cached_load_benchmark,
@@ -93,6 +97,130 @@ def fmt_ratio(x: float) -> str:
 
 
 st.title(f"{_universe_for_title} Momentum Backtest")
+
+
+@st.dialog("Place orders — Kotak Neo")
+def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
+    """Connect-to-Kotak + preview + execute flow (India universes only).
+
+    Credentials are asked HERE (the popup): consumer key, mobile, UCC,
+    TOTP seed, MPIN -- prefilled from NEO_* env / local [kotak_neo] secrets
+    when present, never persisted beyond this browser session. Two-step:
+    entering credentials + Connect establishes today's session; the
+    preview then diffs target vs LIVE holdings; execution needs the
+    explicit static-IP confirmation. Requires this host's public IP
+    whitelisted with Kotak (More -> Trade API -> Add IP)."""
+    st.caption(
+        "Target = current holdings above (after the last completed rebalance). "
+        "Credentials stay in this session only. This host's public IP must be "
+        "whitelisted in Kotak Neo -> More -> Trade API -> Add IP, and the "
+        "session is created from this IP (SEBI static-IP rule)."
+    )
+    client = st.session_state.get("kotak_client")
+    if client is None:
+        _secrets = {}
+        try:
+            _secrets = dict(st.secrets.get("kotak_neo", {}))
+        except Exception:
+            pass
+        with st.form("kotak_connect_form"):
+            consumer_key = st.text_input(
+                "Consumer key (access token)", value=str(_secrets.get("NEO_CONSUMER_KEY", "")),
+                type="password",
+                help="Neo app/web -> More -> Trade API -> API Dashboard -> Create Application.")
+            mobile = st.text_input("Registered mobile (+91...)", value=str(_secrets.get("NEO_MOBILE_NUMBER", "")))
+            ucc = st.text_input("UCC / client code", value=str(_secrets.get("NEO_UCC", "")),
+                                help="5-char client code (Profile section in the Neo app).")
+            totp_seed = st.text_input(
+                "TOTP secret seed", value=str(_secrets.get("NEO_TOTP_SEED", "")), type="password",
+                help="The setup key shown when you registered TOTP with Google Authenticator "
+                     "(not the rotating 6-digit codes).")
+            mpin = st.text_input("MPIN (6-digit trading PIN)", value=str(_secrets.get("NEO_MPIN", "")),
+                                 type="password")
+            submitted = st.form_submit_button("Connect to Kotak Neo")
+        if submitted:
+            try:
+                client = get_broker(
+                    "kotak_neo", consumer_key=consumer_key.strip(), mobile=mobile.strip(),
+                    ucc=ucc.strip(), mpin=mpin.strip(), totp_seed=totp_seed.strip(),
+                )
+                client.connect()
+                st.session_state["kotak_client"] = client
+                st.session_state.pop("kotak_preview", None)
+                st.success("Connected. Session valid for today only.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Connect failed: {e}")
+        return
+
+    # Connected: preview against live holdings, then guarded execution.
+    st.success("Connected to Kotak Neo.")
+    if st.button("Disconnect / logout"):
+        try:
+            client.logout()
+        except Exception:
+            pass
+        st.session_state.pop("kotak_client", None)
+        st.session_state.pop("kotak_preview", None)
+        st.rerun()
+        return
+
+    if st.button("Generate preview vs my live holdings"):
+        try:
+            current = {s: h.qty for s, h in client.get_holdings().items()}
+            all_syms = sorted(set(target) | set(current))
+            live_q = client.get_quotes(all_syms)
+            if not live_q:
+                close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
+                last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
+                live_q = {s: float(last_c[s]) for s in all_syms if s in last_c}
+            orders = build_order_list(target, current, live_q, float(capital))
+            limits = client.get_limits()
+            st.session_state["kotak_preview"] = {
+                "orders": orders, "target": target, "asof": asof_date,
+                "cash": limits.available_cash,
+            }
+            st.rerun()
+        except Exception as e:
+            st.error(f"Preview failed: {e}")
+            return
+
+    preview = st.session_state.get("kotak_preview")
+    if preview is None:
+        st.caption("Click Generate to diff the target against your live Kotak holdings.")
+        return
+    orders = preview["orders"]
+    buy_v = orders.loc[orders["side"] == "BUY", "est_value"].sum() if len(orders) else 0.0
+    sell_v = orders.loc[orders["side"] == "SELL", "est_value"].sum() if len(orders) else 0.0
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Available cash", f"{_ccy} {preview['cash']:,.0f}" if preview.get("cash") is not None else "-")
+    m2.metric("Net cash needed", f"{_ccy} {buy_v - sell_v:,.0f}")
+    m3.metric("Orders", len(orders))
+    if len(orders):
+        st.dataframe(orders, hide_index=True, width="stretch")
+        st.download_button("Download order list (CSV)",
+                           orders.to_csv(index=False).encode("utf-8"),
+                           file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
+    else:
+        st.success("Portfolio already matches the target — no orders needed.")
+        return
+    confirm = st.checkbox(
+        "I confirm this dashboard runs on my Kotak-whitelisted static-IP host, "
+        "the preview above is correct, and I want to place these MARKET orders now."
+    )
+    if st.button("🚀 Place market orders", disabled=not confirm):
+        results = []
+        for r in orders.itertuples():
+            res = client.place_market_order(OrderRequest(
+                symbol=r.symbol, side=r.side, qty=int(r.qty),
+                tag=f"nifty500-{preview['asof'].date()}"))
+            results.append({"symbol": r.symbol, "side": r.side, "qty": int(r.qty),
+                            "ok": res.ok, "order_id": res.order_id or "", "message": res.message})
+            st.write(f"{r.side} {r.symbol} x{int(r.qty)}: **{'OK' if res.ok else 'FAILED'}** "
+                     f"{res.order_id or ''} {res.message}")
+        st.session_state["broker_exec_results"] = results
+        st.warning("Each order attempted exactly once. Reconcile fills in the Kotak order book — "
+                   "failed/ambiguous orders are NOT retried automatically. Then refresh holdings.")
 st.caption(
     "Cross-sectional momentum: rank stocks by trailing return, go long the top N "
     "equal-weighted, rebalance periodically."
@@ -1129,6 +1257,23 @@ else:
             else:
                 st.caption(f"As of {actual_last.date()} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
                 st.dataframe(pd.DataFrame({"Symbol": last_holdings}), hide_index=True, height=300)
+                # --- Place orders via Kotak Neo (India only; see dialog) ---
+                if st.button("📋 Place orders (Kotak Neo)", key="place_orders_btn",
+                             disabled=is_non_india or last_holdings == ["GOLD"],
+                             help="Opens a dialog: enter Kotak Neo credentials, connect, "
+                                  "preview the diff vs your live holdings, then execute "
+                                  "market orders. Requires this host's IP whitelisted with Kotak."):
+                    st.session_state["show_kotak_dialog"] = True
+                if is_non_india:
+                    st.caption("Broker execution is India-only (Kotak Neo adapter); US/Canada universes use the Manual page/CSV lists.")
+                if st.session_state.get("broker_exec_results"):
+                    with st.expander("Last Kotak execution results"):
+                        st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
+                if st.session_state.get("show_kotak_dialog"):
+                    _kotak_orders_dialog(
+                        target=last_holdings, asof_date=actual_last,
+                        n_stocks=n_stocks, capital=trade_log_capital,
+                    )
         else:
             st.caption("No rebalance has occurred yet with these parameters.")
 
