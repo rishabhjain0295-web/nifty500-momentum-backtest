@@ -99,7 +99,7 @@ def fmt_ratio(x: float) -> str:
 st.title(f"{_universe_for_title} Momentum Backtest")
 
 
-@st.dialog("Place orders — Kotak Neo")
+@st.dialog("Place orders — Kotak Neo", width="large")
 def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     """Connect-to-Kotak + preview + execute flow (India universes only).
 
@@ -195,20 +195,26 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             st.error(st.session_state.pop("kotak_auth_error"))
             st.caption("Your entered details have been restored below — fix what's needed and Connect again (re-auth).")
         with st.form("kotak_connect_form"):
-            consumer_key = st.text_input(
-                "Consumer key (access token)", value=_prefill("NEO_CONSUMER_KEY"),
-                type="password",
-                help="Neo app/web -> More -> Trade API -> API Dashboard -> Create Application.")
-            mobile = st.text_input("Registered mobile (+91...)", value=_prefill("NEO_MOBILE_NUMBER"))
-            ucc = st.text_input("UCC / client code", value=_prefill("NEO_UCC"),
-                                help="5-char client code (Profile section in the Neo app).")
+            _r1c1, _r1c2 = st.columns(2)
+            with _r1c1:
+                consumer_key = st.text_input(
+                    "Consumer key (access token)", value=_prefill("NEO_CONSUMER_KEY"),
+                    type="password",
+                    help="Neo app/web -> More -> Trade API -> API Dashboard -> Create Application.")
+            with _r1c2:
+                ucc = st.text_input("UCC / client code", value=_prefill("NEO_UCC"),
+                                    help="5-char client code (Profile section in the Neo app).")
+            _r2c1, _r2c2 = st.columns(2)
+            with _r2c1:
+                mobile = st.text_input("Registered mobile (+91...)", value=_prefill("NEO_MOBILE_NUMBER"))
+            with _r2c2:
+                mpin = st.text_input("MPIN (6-digit trading PIN)", value=_prefill("NEO_MPIN"),
+                                     type="password")
             totp_seed = st.text_input(
                 "TOTP secret seed", value=_prefill("NEO_TOTP_SEED"), type="password",
                 help="The setup key shown when you registered TOTP with Google Authenticator "
                      "(not the rotating 6-digit codes).")
-            mpin = st.text_input("MPIN (6-digit trading PIN)", value=_prefill("NEO_MPIN"),
-                                 type="password")
-            submitted = st.form_submit_button("Connect to Kotak Neo")
+            submitted = st.form_submit_button("Connect to Kotak Neo", width="stretch")
         if submitted:
             # Remember exactly what was entered BEFORE attempting auth, so
             # any failure (400/401/wrong field) restores it for correction
@@ -240,7 +246,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
 
     # Connected: preview against live holdings, then guarded execution.
     st.success("Connected to Kotak Neo.")
-    if st.button("Disconnect / logout"):
+    if st.button("Disconnect / logout", width="stretch"):
         try:
             client.logout()
         except Exception:
@@ -250,16 +256,34 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         st.rerun()
         return
 
-    if st.button("Generate preview vs my live holdings"):
+    if st.button("Generate preview vs my live holdings", width="stretch", type="primary"):
         try:
-            current = {s: h.qty for s, h in client.get_holdings().items()}
+            _holdings = client.get_holdings()
+            current = {s: h.qty for s, h in _holdings.items()}
             all_syms = sorted(set(target) | set(current))
             live_q = client.get_quotes(all_syms)
-            if not live_q:
-                close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
-                last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
-                live_q = {s: float(last_c[s]) for s in all_syms if s in last_c}
-            orders = build_order_list(target, current, live_q, float(capital))
+            # Per-symbol price merge: live quote -> local latest close ->
+            # broker holding closePrice. Held names outside the local
+            # dataset (LIQUIDBEES, recent listings) price off the broker
+            # row instead of aborting the whole preview.
+            close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
+            last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
+            prices = {}
+            for s in all_syms:
+                p = live_q.get(s) or last_c.get(s)
+                if not p:
+                    h = _holdings.get(s)
+                    p = h.close_price if h is not None else None
+                if p:
+                    prices[s] = float(p)
+            orders, _unpriced_targets = build_order_list(
+                target, current, prices, float(capital), return_unpriced=True)
+            if _unpriced_targets:
+                st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
+            _unpriced_exits = sorted(s for s in current if s not in target and s not in prices)
+            if _unpriced_exits:
+                st.warning(f"Held symbols with no reference price will be fully sold at market "
+                           f"(est. value unknown): {_unpriced_exits}")
             # Limits/cash display is best-effort: a limits failure (other
             # than an expired session, handled below) must not abort an
             # otherwise-ready preview.
@@ -286,14 +310,38 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         st.caption("Click Generate to diff the target against your live Kotak holdings.")
         return
     orders = preview["orders"]
-    buy_v = orders.loc[orders["side"] == "BUY", "est_value"].sum() if len(orders) else 0.0
-    sell_v = orders.loc[orders["side"] == "SELL", "est_value"].sum() if len(orders) else 0.0
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Available cash", f"{_ccy} {preview['cash']:,.0f}" if preview.get("cash") is not None else "-")
-    m2.metric("Net cash needed", f"{_ccy} {buy_v - sell_v:,.0f}")
-    m3.metric("Orders", len(orders))
+    buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
+    sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
+    _net = buy_v - sell_v
+    _cash = preview.get("cash")
+    _summary = pd.DataFrame([
+        {"Item": "Available cash (limits)", f"Amount ({_ccy})": f"{_cash:,.0f}" if _cash is not None else "—"},
+        {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy})": f"{sell_v:,.0f}"},
+        {"Item": "Buy orders (est. cost)", f"Amount ({_ccy})": f"{buy_v:,.0f}"},
+        {"Item": "Net cash needed (buys − sells)", f"Amount ({_ccy})": f"{_net:,.0f}"},
+        {"Item": "Est. cash after execution", f"Amount ({_ccy})":
+            f"{_cash - _net:,.0f}" if _cash is not None else "— (limits unavailable)"},
+    ])
+    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on Rs {float(capital):,.0f} capital")
+    st.dataframe(_summary, hide_index=True, width="stretch")
+    _shortfall = (_cash is not None and _net > _cash)
+    if _shortfall:
+        st.warning(f"Est. buys exceed available cash + sell proceeds by {_ccy} {_net - _cash:,.0f} — "
+                   "some buy orders may be rejected for insufficient funds. Consider lowering the "
+                   "trade-log capital above, or fund the account first.")
+    elif _cash is not None:
+        st.caption(f"Est. cash after execution: {_ccy} {_cash - _net:,.0f}.")
     if len(orders):
-        st.dataframe(orders, hide_index=True, width="stretch")
+        st.divider()
+        st.markdown("**Orders (sells first, then buys)**")
+        st.dataframe(
+            orders.style.format({
+                "est_price": f"{_ccy} {{:,.2f}}",
+                "est_value": f"{_ccy} {{:,.0f}}",
+                "qty": "{:,}",
+            }),
+            hide_index=True, width="stretch", height=340,
+        )
         st.download_button("Download order list (CSV)",
                            orders.to_csv(index=False).encode("utf-8"),
                            file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
@@ -304,7 +352,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         "I confirm this dashboard runs on my Kotak-whitelisted static-IP host, "
         "the preview above is correct, and I want to place these MARKET orders now."
     )
-    if st.button("🚀 Place market orders", disabled=not confirm):
+    if st.button("🚀 Place market orders", disabled=not confirm, width="stretch", type="primary"):
         results = []
         for r in orders.itertuples():
             res = client.place_market_order(OrderRequest(

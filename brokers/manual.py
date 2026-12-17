@@ -36,7 +36,12 @@ class ManualBrokerClient:
             qty = int(r.Qty)
             if sym and qty:
                 avg = getattr(r, "AvgPrice", None)
-                out[sym] = Holding(sym, qty, float(avg) if avg not in (None, "") else None)
+                close = getattr(r, "ClosePrice", None)
+                out[sym] = Holding(
+                    sym, qty,
+                    float(avg) if avg not in (None, "") else None,
+                    float(close) if close not in (None, "") else None,
+                )
         return out
 
     def get_limits(self) -> Limits:

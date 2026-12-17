@@ -315,7 +315,14 @@ class KotakNeoClient:
                 continue
             if sym and qty:
                 avg = row.get("averagePrice", row.get("avgPrice"))
-                out[sym] = Holding(sym, qty, float(avg) if avg is not None else None)
+                close_raw = row.get("closingPrice", row.get("ltp", row.get("last_price")))
+                try:
+                    close_price = float(close_raw) if close_raw not in (None, "") else None
+                except (TypeError, ValueError):
+                    close_price = None
+                out[sym] = Holding(sym, qty,
+                                   float(avg) if avg is not None else None,
+                                   close_price if close_price and close_price > 0 else None)
         return out
 
     def get_limits(self) -> Limits:

@@ -99,16 +99,38 @@ def main() -> None:
         current = {s: h.qty for s, h in current_holdings.items()}
         all_syms = sorted(set(target) | set(current))
         live_quotes = broker.get_quotes(all_syms)
-        prices = {s: live_quotes.get(s) or local_quotes.get(s) for s in all_syms}
-        limits = broker.get_limits()
-        orders = build_order_list(target, current, prices, args.capital)  # type: ignore[arg-type]
+        # Per-symbol merge (never all-or-nothing): live quote -> broker
+        # holding closePrice -> local latest close. Held symbols outside
+        # the local dataset (LIQUIDBEES etc.) price off the broker row.
+        prices = {}
+        for s in all_syms:
+            p = live_quotes.get(s) or local_quotes.get(s)
+            if not p:
+                h = current_holdings.get(s)
+                p = h.close_price if h is not None else None
+            if p:
+                prices[s] = float(p)
+        try:
+            limits = broker.get_limits()
+        except Exception as e:
+            print(f"Warning: could not fetch limits ({e}) -- continuing without cash display.")
+            limits = None
+        orders, unpriced_targets = build_order_list(
+            target, current, prices, args.capital, return_unpriced=True)  # type: ignore[arg-type]
+        _unpriced_exits = sorted(s for s in current
+                                 if s not in target and s not in prices)
+        if unpriced_targets:
+            print(f"Warning: no reference price for target symbols (excluded from orders): {unpriced_targets}")
+        if _unpriced_exits:
+            print(f"Note: held non-target symbols have no reference price; full-quantity "
+                  f"market SELLs added with unknown est. value: {_unpriced_exits}")
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         orders.to_csv(out, index=False)
         buys = orders[orders["side"] == "BUY"]["est_value"].sum() if len(orders) else 0.0
         sells = orders[orders["side"] == "SELL"]["est_value"].sum() if len(orders) else 0.0
         print(f"Broker {broker.name} | Universe {args.universe}: target (as of {asof.date()}, {len(target)} names) {target}")
-        print(f"Current: {len(current)} positions | limits cash: {limits.available_cash}")
+        print(f"Current: {len(current)} positions | limits cash: {limits.available_cash if limits else None}")
         print(f"Capital {args.capital:,.0f}: {len(orders)} orders -> buys {buys:,.0f}, sells {sells:,.0f}, "
               f"net cash needed {buys - sells:,.0f} -> {out}")
         if len(orders):

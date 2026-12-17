@@ -24,6 +24,11 @@ class Holding:
     symbol: str
     qty: int
     avg_price: float | None = None
+    # Broker-reported latest/closing price for the held symbol when the
+    # payload carries one (Kotak holdings: closingPrice). Used only as a
+    # pricing fallback for held names outside a strategy's local dataset
+    # (e.g. LIQUIDBEES, recent listings) -- never for target sizing.
+    close_price: float | None = None
 
 
 @dataclass
