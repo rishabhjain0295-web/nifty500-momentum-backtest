@@ -52,6 +52,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 
 from brokers.base import Holding, Limits, OrderRequest, OrderResult, Quote
@@ -190,6 +191,8 @@ class WealthsimpleClient:
         self._accounts_cache: list[dict] | None = None
         self._security_cache: dict[str, dict] = {}
         self._sess = None  # lazy HTTP session (requests, or curl_cffi if present)
+        self._device_id: str | None = None  # wssdi cookie from login-page bootstrap
+        self._session_id: str = str(uuid.uuid4())
 
     # -- HTTP plumbing ---------------------------------------------------------
     def _http(self):
@@ -202,9 +205,45 @@ class WealthsimpleClient:
                 self._sess = _rq.Session()
         return self._sess
 
+    def _device_headers(self) -> dict:
+        h: dict = {}
+        if getattr(self, "_device_id", None):
+            h["x-ws-device-id"] = self._device_id
+        if getattr(self, "_session_id", None):
+            h["x-ws-session-id"] = self._session_id
+        return h
+
+    def _ensure_device(self) -> None:
+        """Bootstrap the wssdi device cookie from the login page (best-effort;
+        maintained clients send it as x-ws-device-id on every request).
+        Falls back to a generated uuid if the cookie isn't issued."""
+        if getattr(self, "_device_id", None):
+            return
+        try:
+            resp = self._http().get("https://my.wealthsimple.com/app/login",
+                                    headers={"User-Agent": _USER_AGENT}, timeout=20)
+            wid = None
+            cookies = getattr(resp, "cookies", None)
+            try:
+                wid = cookies.get("wssdi") if cookies is not None else None
+            except Exception:
+                wid = None
+            if not wid:
+                raw = str(getattr(resp, "headers", {}) or {})
+                _i = raw.lower().find("wssdi=")
+                if _i >= 0:
+                    wid = raw[_i + 6:].split(";")[0].strip().strip("'\"")
+            if wid:
+                self._device_id = str(wid)
+        except Exception:
+            pass
+        if not self._device_id:
+            self._device_id = str(uuid.uuid4())
+
     def _headers(self, auth: bool = True) -> dict:
         h = {"Accept": "application/json", "Content-Type": "application/json",
              "User-Agent": _USER_AGENT, "x-ws-profile": "trade", "x-ws-api-version": "12"}
+        h.update(self._device_headers())
         if auth and self.session and self.session.get("access_token"):
             h["Authorization"] = f"Bearer {self.session['access_token']}"
         return h
@@ -244,6 +283,7 @@ class WealthsimpleClient:
         headers = {"Accept": "application/json", "Content-Type": "application/json",
                    "User-Agent": _USER_AGENT, "x-ws-profile": profile,
                    "x-ws-api-version": "12"}
+        headers.update(self._device_headers())
         if extra_headers:
             headers.update(extra_headers)
         return self._http().post(OAUTH_TOKEN_URL, json=payload, headers=headers, timeout=30)
@@ -260,6 +300,7 @@ class WealthsimpleClient:
         save_session_cache(self.session, email=self.email)
 
     def _refresh_tokens(self) -> None:
+        self._ensure_device()
         refresh = (self.session or {}).get("refresh_token")
         if not refresh:
             raise WealthsimpleSessionExpiredError("no refresh token -- re-authentication required")
@@ -278,6 +319,7 @@ class WealthsimpleClient:
     def _password_login(self) -> None:
         if not self.email or not self.password:
             raise RuntimeError("Wealthsimple email/password required (enter them in the dialog).")
+        self._ensure_device()
         client_id = str(self.client_id).strip()
         client_token = None
         try:
@@ -314,7 +356,8 @@ class WealthsimpleClient:
         # "undefined" + explicit otp_claim null on the password grant.
         payload = {
             "grant_type": "password", "username": str(self.email).strip(),
-            "password": self.password, "skip_provision": True, "scope": SCOPE,
+            "password": self.password, "skip_provision": True,
+            "scope": getattr(self, "_login_scope", None) or SCOPE,
             "client_id": client_id, "otp_claim": None,
         }
         resp = self._token_post(payload, extra_headers=headers, profile="undefined")
@@ -370,6 +413,18 @@ class WealthsimpleClient:
                         "(or a TOTP secret seed), or approve the sign-in prompt in the app.")
             elif str(otp_req).lower() == "true":
                 hint = " Wealthsimple rejected the TOTP code -- get a fresh code and retry immediately."
+            # Scope fallback: if the write-scope grant is rejected with the
+            # generic invalid_grant, retry ONCE with read-only scope (some
+            # accounts/clients aren't entitled to trade.write). A successful
+            # read-only token still covers accounts/holdings/quotes; order
+            # placement would then surface a scope error at trade time.
+            if body.get("error") == "invalid_grant" and not getattr(self, "_login_scope", None):
+                self._login_scope = "trade.read invest.read"
+                try:
+                    self._password_login()
+                    return
+                except Exception:
+                    self._login_scope = None
             raise RuntimeError(
                 f"Wealthsimple login failed (HTTP {resp.status_code}): {(resp.text or '')[:400]}{hint}")
         self._store_tokens(body)
