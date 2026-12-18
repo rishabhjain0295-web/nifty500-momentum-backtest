@@ -22,6 +22,13 @@ try:  # REST + pyotp only (curl_cffi used opportunistically if installed)
 except Exception:  # pragma: no cover - missing requests/pyotp
     pass
 
+try:  # SnapTrade partner API (signed requests; stdlib + requests only)
+    from brokers.snaptrade import SnapTradeClient
+
+    BROKERS["snaptrade"] = SnapTradeClient
+except Exception:  # pragma: no cover - missing requests
+    pass
+
 
 def get_broker(name: str, **kwargs):
     """Instantiate a registered broker adapter by name."""

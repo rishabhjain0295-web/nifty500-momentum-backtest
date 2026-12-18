@@ -17,6 +17,7 @@ __pycache__/
 .streamlit/kotak_donottrade.json
 .streamlit/wealthsimple_session.json
 .streamlit/wealthsimple_creds.json
+.streamlit/snaptrade_creds.json
 secrets/
 download_log.txt
 download_historical_log.txt

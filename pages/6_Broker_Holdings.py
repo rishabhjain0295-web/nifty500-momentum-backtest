@@ -1,9 +1,10 @@
 """
 Broker Holdings: live holdings from the connected broker for the selected
-universe -- Kotak Neo for Indian universes, Wealthsimple for Canada
-(TSX Composite + CAD-hedged CDRs). Read-only view (order placement stays
-in the Backtest page's Place-orders dialog); sessions/credentials are the
-same saved ones the dialogs use, so connecting here carries over there.
+universe -- Kotak Neo for Indian universes, SnapTrade (Wealthsimple) for
+Canada (TSX Composite + CAD-hedged CDRs). Read-only view (order placement
+stays in the Backtest page's Place-orders dialog); sessions/credentials
+are the same saved ones the dialogs use, so connecting here carries over
+there and vice versa.
 
 Holdings can be tagged "do not trade" (shared store with the order
 dialogs): tagged names are excluded from rebalance order lists entirely.
@@ -19,9 +20,9 @@ st.set_page_config(page_title="Broker Holdings", layout="wide")
 st.title("Broker Holdings")
 st.caption(
     "Live holdings from your connected broker for the selected universe — "
-    "Kotak Neo (India) or Wealthsimple (Canada). Read-only here; placing "
-    "orders stays in the Backtest page's Place-orders dialog. Sessions and "
-    "the do-not-trade tags are shared with that dialog."
+    "Kotak Neo (India) or Wealthsimple via SnapTrade (Canada). Read-only "
+    "here; placing orders stays in the Backtest page's Place-orders dialog. "
+    "Sessions and the do-not-trade tags are shared with that dialog."
 )
 
 with st.sidebar:
@@ -31,49 +32,41 @@ with st.sidebar:
     universe_label = st.selectbox(
         "Universe", universe_options, index=universe_options.index("Nifty 500"), key="broker_universe",
         help="Decides which broker to connect: Indian universes use Kotak Neo, "
-             "Canada 500 / US CDRs (CAD Hedged) use Wealthsimple.",
+             "Canada 500 / US CDRs (CAD Hedged) use SnapTrade to Wealthsimple.",
     )
 
 if is_us_universe(universe_label):
     st.info("US universes (S&P 500 / NASDAQ-100) have no broker connection yet — "
             "use the Manual page / CSV order lists for those. Switch to an Indian "
-            "universe (Kotak Neo) or Canada 500 (Wealthsimple) to view live holdings.")
+            "universe (Kotak Neo) or Canada 500 (SnapTrade/Wealthsimple) to view live holdings.")
     st.stop()
 
-_is_ws = is_ca_universe(universe_label)
-broker_name = "wealthsimple" if _is_ws else "kotak_neo"
-broker_label = "Wealthsimple" if _is_ws else "Kotak Neo"
+_is_snap = is_ca_universe(universe_label)
+broker_name = "snaptrade" if _is_snap else "kotak_neo"
+broker_label = "SnapTrade (Wealthsimple)" if _is_snap else "Kotak Neo"
 _ccy = currency_for_universe(universe_label)
-_client_key = "ws_client" if _is_ws else "kotak_client"
-
-
-def _rerun_page() -> None:
-    st.rerun()
+_client_key = "snap_client" if _is_snap else "kotak_client"
 
 
 def _restore_client():
-    """Adopt a saved same-day session if one exists (validated read-only);
-    returns the connected client or None (form shown)."""
-    if _is_ws:
-        from brokers.wealthsimple import (
-            DEFAULT_CLIENT_ID, WealthsimpleSessionExpiredError,
-            clear_session_cache as _ws_clear, load_creds_cache as _ws_creds,
-            load_session_cache as _ws_load_session,
+    """Adopt a saved session/credentials if present (validated read-only);
+    returns the connected client or None (connection form shown)."""
+    if _is_snap:
+        from brokers.snaptrade import (
+            SnapTradeSessionExpiredError, load_creds_cache as _snap_creds,
         )
-        disk = _ws_creds()
-        sess = _ws_load_session(disk.get("WS_EMAIL"), disk.get("WS_CLIENT_ID") or DEFAULT_CLIENT_ID)
-        if not sess:
+        disk = _snap_creds()
+        if not disk.get("ST_CLIENT_ID"):
             return None
         client = get_broker(
-            "wealthsimple", email=disk.get("WS_EMAIL"), password=disk.get("WS_PASSWORD"),
-            totp_seed=disk.get("WS_TOTP_SEED"), client_id=disk.get("WS_CLIENT_ID") or DEFAULT_CLIENT_ID,
-            account_id=disk.get("WS_ACCOUNT_ID") or None, session=sess)
+            "snaptrade", client_id=disk.get("ST_CLIENT_ID"), consumer_key=disk.get("ST_CONSUMER_KEY"),
+            user_id=disk.get("ST_USER_ID") or None, user_secret=disk.get("ST_USER_SECRET") or None,
+            account_id=disk.get("ST_ACCOUNT_ID") or None,
+            mode=disk.get("ST_MODE") or "personal")
         try:
             client.connect()
-            client.get_accounts()
-        except WealthsimpleSessionExpiredError as e:
-            _ws_clear()
-            st.session_state["broker_auth_error"] = f"Saved Wealthsimple session rejected — please reconnect. {e}"
+        except SnapTradeSessionExpiredError as e:
+            st.session_state["broker_auth_error"] = f"SnapTrade auth rejected — check credentials. {e}"
             return None
         except Exception:
             return None
@@ -110,47 +103,83 @@ if client is None:
 if client is None:
     if st.session_state.get("broker_auth_error"):
         st.error(st.session_state.pop("broker_auth_error"))
-    if _is_ws:
-        from brokers.wealthsimple import DEFAULT_CLIENT_ID as _WS_DEF_CLIENT
-        from brokers.wealthsimple import load_creds_cache as _ws_load_creds2
-        _disk = _ws_load_creds2()
-        _seed_prefill = str(_disk.get("WS_TOTP_SEED") or "")
-        if _seed_prefill.isdigit() and len(_seed_prefill) == 6:
-            _seed_prefill = ""
-        with st.form("broker_ws_connect"):
-            email = st.text_input("Wealthsimple email", value=str(_disk.get("WS_EMAIL") or ""))
-            password = st.text_input("Password", value=str(_disk.get("WS_PASSWORD") or ""), type="password")
-            totp_seed = st.text_input("TOTP secret seed (if 2FA enabled)", value=_seed_prefill, type="password",
-                                      help="Authenticator SETUP key, or leave blank and use the 6-digit code below.")
-            otp_code = st.text_input("2FA code now (6-digit, no seed saved)", value="", type="password",
-                                     help="Paste the CURRENT Authenticator code and Connect immediately "
-                                          "(expires ~30s, never saved), or leave blank and approve the "
-                                          "sign-in prompt in the Wealthsimple app.")
-            _c1, _c2 = st.columns(2)
-            with _c1:
-                ws_client_id = st.text_input("Client ID (advanced)", value=str(_disk.get("WS_CLIENT_ID") or _WS_DEF_CLIENT))
-            with _c2:
-                ws_account_id = st.text_input("Account ID (optional)", value=str(_disk.get("WS_ACCOUNT_ID") or ""))
-            if st.form_submit_button("Connect to Wealthsimple", width="stretch"):
-                from brokers.wealthsimple import save_creds_cache as _ws_save_creds
-                _entered = {"WS_EMAIL": email.strip(), "WS_PASSWORD": password,
-                            "WS_TOTP_SEED": totp_seed.strip(),
-                            "WS_CLIENT_ID": ws_client_id.strip() or _WS_DEF_CLIENT,
-                            "WS_ACCOUNT_ID": ws_account_id.strip()}
-                _ws_save_creds(_entered)
+    if _is_snap:
+        from brokers.snaptrade import DASHBOARD_URL as _SNAP_DASHBOARD_URL
+        from brokers.snaptrade import load_creds_cache as _snap_load_creds2
+        from brokers.snaptrade import save_creds_cache as _snap_save_creds2
+        _disk = _snap_load_creds2()
+        _mode_default = "Commercial API Key" if str(_disk.get("ST_MODE") or "").lower() == "commercial" else "Personal API Key"
+        st.session_state.setdefault("snap_page_mode_input", _mode_default)
+        _mode_label = st.selectbox("SnapTrade auth mode", ["Personal API Key", "Commercial API Key"],
+                                   key="snap_page_mode_input")
+        _is_comm = _mode_label.startswith("Commercial")
+        _cid = st.text_input("Client ID", value=str(_disk.get("ST_CLIENT_ID") or ""), key="snap_page_client_id")
+        _ckey = st.text_input("Consumer Key", value=str(_disk.get("ST_CONSUMER_KEY") or ""), type="password",
+                              key="snap_page_consumer_key")
+        _uid = _usecret = None
+        if _is_comm:
+            _uid = st.text_input("SnapTrade User ID", value=str(_disk.get("ST_USER_ID") or "trador-canada"),
+                                 key="snap_page_user_id")
+            _usecret = st.text_input("User Secret", value=str(_disk.get("ST_USER_SECRET") or ""), type="password",
+                                     key="snap_page_user_secret")
+        _acct = st.text_input("Account ID (optional)", value=str(_disk.get("ST_ACCOUNT_ID") or ""),
+                              key="snap_page_account_id")
+
+        def _collect_snap() -> dict:
+            return {"ST_MODE": "commercial" if _is_comm else "personal",
+                    "ST_CLIENT_ID": _cid.strip(), "ST_CONSUMER_KEY": _ckey,
+                    "ST_USER_ID": (_uid or "").strip(), "ST_USER_SECRET": (_usecret or ""),
+                    "ST_ACCOUNT_ID": _acct.strip()}
+
+        _b1, _b2, _b3 = st.columns(3)
+        with _b1:
+            if st.button("Save & Connect to SnapTrade", width="stretch"):
+                _entered = _collect_snap()
+                _snap_save_creds2(_entered)
                 try:
-                    _c = get_broker("wealthsimple", email=email.strip(), password=password,
-                                    totp_seed=totp_seed.strip(), client_id=_entered["WS_CLIENT_ID"],
-                                    account_id=_entered["WS_ACCOUNT_ID"] or None,
-                                    otp_code=otp_code.strip() or None)
-                    with st.spinner("Logging in — approve the prompt in the Wealthsimple app if asked..."):
-                        _c.connect()
-                    _c.get_accounts()
-                    st.session_state["ws_client"] = _c
-                    _rerun_page()
+                    _c = get_broker("snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                    consumer_key=_entered["ST_CONSUMER_KEY"],
+                                    user_id=_entered["ST_USER_ID"] or None,
+                                    user_secret=_entered["ST_USER_SECRET"] or None,
+                                    account_id=_entered["ST_ACCOUNT_ID"] or None,
+                                    mode=_entered["ST_MODE"])
+                    _c.connect()
+                    st.session_state["snap_client"] = _c
+                    st.rerun()
                 except Exception as e:
                     st.session_state["broker_auth_error"] = f"Connect failed: {e}"
-                    _rerun_page()
+                    st.rerun()
+        with _b2:
+            if _is_comm and st.button("Register SnapTrade user", width="stretch"):
+                _entered = _collect_snap()
+                _snap_save_creds2(_entered)
+                try:
+                    _c = get_broker("snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                    consumer_key=_entered["ST_CONSUMER_KEY"], mode="commercial")
+                    _secret = _c.register_user(_entered["ST_USER_ID"] or "trador-canada")
+                    st.session_state["snap_page_user_secret"] = _secret
+                    _snap_save_creds2({**_entered, "ST_USER_SECRET": _secret, "ST_USER_ID": _c.user_id})
+                    st.success("SnapTrade user registered — secret saved. Now open the portal and connect Wealthsimple.")
+                except Exception as e:
+                    st.error(f"Register failed: {e}")
+        with _b3:
+            if st.button("Connect Wealthsimple (portal)", width="stretch"):
+                if _is_comm:
+                    _entered = _collect_snap()
+                    try:
+                        _c = get_broker("snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                        consumer_key=_entered["ST_CONSUMER_KEY"],
+                                        user_id=_entered["ST_USER_ID"] or None,
+                                        user_secret=_entered["ST_USER_SECRET"] or None,
+                                        mode="commercial")
+                        st.link_button("Open SnapTrade Connection Portal (5 min)",
+                                       _c.login_portal_url(), width="stretch")
+                    except Exception as e:
+                        st.error(f"Portal link failed: {e}")
+                else:
+                    st.link_button("Open SnapTrade Dashboard", _SNAP_DASHBOARD_URL, width="stretch")
+        st.caption("After connecting Wealthsimple in the portal/dashboard, click Save & Connect here "
+                   "(or Refresh holdings once connected).")
     else:
         from brokers.kotak_neo import load_creds_cache as _k_load_creds2
         _disk = _k_load_creds2()
@@ -171,10 +200,10 @@ if client is None:
                                     ucc=ucc.strip(), mpin=mpin.strip(), totp_seed=totp_seed.strip())
                     _c.connect()
                     st.session_state["kotak_client"] = _c
-                    _rerun_page()
+                    st.rerun()
                 except Exception as e:
                     st.session_state["broker_auth_error"] = f"Connect failed: {e}"
-                    _rerun_page()
+                    st.rerun()
     st.stop()
 
 # Connected ---------------------------------------------------------------
@@ -184,7 +213,7 @@ with _c1:
     if st.button("🔄 Refresh holdings", width="stretch"):
         with st.spinner("Refreshing holdings..."):
             pass
-        _rerun_page()
+        st.rerun()
 with _c2:
     if st.button("Disconnect / logout", width="stretch"):
         try:
@@ -192,22 +221,25 @@ with _c2:
         except Exception:
             pass
         st.session_state.pop(_client_key, None)
-        _rerun_page()
+        st.rerun()
 
-if _is_ws:
+if _is_snap:
     try:
         _accounts = client.get_accounts()
     except Exception as e:
         _accounts = []
         st.warning(f"Could not list accounts: {e}")
     if _accounts:
-        _labels = {f"{a.get('nickname') or a.get('account_type')} · {a.get('base_currency') or ''} · …{str(a.get('id'))[-6:]}": str(a.get("id")) for a in _accounts}
+        _labels = {client.account_label(a): str(a.get("id")) for a in _accounts}
         _cur = next((k for k, v in _labels.items() if v == str(client._resolve_account_id())), list(_labels)[0])
-        _picked = st.selectbox("Wealthsimple account", list(_labels), index=list(_labels).index(_cur))
+        _picked = st.selectbox("SnapTrade account", list(_labels), index=list(_labels).index(_cur))
         if _labels[_picked] != str(client._resolve_account_id()):
             client.account_id = _labels[_picked]
             client._accounts_cache = None
-            _rerun_page()
+            st.rerun()
+    else:
+        st.info("No brokerage account linked yet — connect Wealthsimple via the SnapTrade portal/dashboard "
+                "(Place-orders dialog has the portal link), then Refresh holdings.")
 
 try:
     holdings = client.get_holdings()
@@ -215,14 +247,8 @@ except Exception as e:
     _expired = "session" in str(e).lower() and ("401" in str(e) or "expired" in str(e).lower() or "invalid" in str(e).lower())
     if _expired:
         st.session_state.pop(_client_key, None)
-        if _is_ws:
-            from brokers.wealthsimple import clear_session_cache as _ws_clear2
-            _ws_clear2()
-        else:
-            from brokers.kotak_neo import clear_session_cache as _k_clear2
-            _k_clear2()
         st.session_state["broker_auth_error"] = f"Session rejected — please reconnect. {e}"
-        _rerun_page()
+        st.rerun()
     st.error(f"Could not fetch holdings: {e}")
     st.stop()
 
@@ -284,4 +310,4 @@ if _new_tags != {str(s).upper() for s in _old_tags}:
     from brokers.do_not_trade import save_do_not_trade
     save_do_not_trade(_new_tags)
     st.info("Do-not-trade tags saved (shared with the Place-orders dialogs).")
-    _rerun_page()
+    st.rerun()
