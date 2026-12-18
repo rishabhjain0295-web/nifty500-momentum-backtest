@@ -647,14 +647,17 @@ class KotakNeoClient:
     def place_market_order(self, req: OrderRequest) -> OrderResult:
         return self.place_order(req)
 
-    def place_limit_orders_at_touch(
+    def _place_limit_at_touch_batch(
         self,
         requests: list[OrderRequest],
         reference_prices: dict[str, float] | None = None,
         max_stale_pct: float = 0.5,
         tag: str = "trador",
     ) -> list[OrderResult]:
-        """Sequential limit-at-touch placement (recommended for live use).
+        """Sequential limit-at-touch placement for ONE batch (low-level).
+
+        Live rebalances should go through place_rebalance_orders(), which
+        adds sells-first fill sequencing on top of this batch primitive.
 
         For each order IN SEQUENCE: fetch a FRESH quote right before
         sending, price BUY at the best ask / SELL at the best bid (rounded
@@ -727,4 +730,169 @@ class KotakNeoClient:
             results.append(res)
             if "[reauth-required]" in res.message:
                 stopped = True
+        return results
+
+    def place_limit_orders_at_touch(
+        self,
+        requests: list[OrderRequest],
+        reference_prices: dict[str, float] | None = None,
+        max_stale_pct: float = 0.5,
+        tag: str = "trador",
+    ) -> list[OrderResult]:
+        """Sequential limit-at-touch batch (back-compatible primitive).
+
+        Prefer place_rebalance_orders() for a full sell->buy rebalance:
+        it places sells first, waits for their fills/proceeds, and only
+        then sends buys.
+        """
+        return self._place_limit_at_touch_batch(requests, reference_prices,
+                                                max_stale_pct=max_stale_pct, tag=tag)
+
+    def _order_book_rows(self) -> list[dict]:
+        resp = self._get("/quick/user/orders")
+        rows = resp.get("data") if isinstance(resp, dict) else resp
+        if isinstance(rows, dict):
+            rows = rows.get("orders") or rows.get("data") or []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def _wait_for_sell_fills(
+        self,
+        sell_results: list[OrderResult],
+        timeout_s: float = 60.0,
+        poll_s: float = 2.0,
+    ) -> dict[str, dict]:
+        """Poll (read-only) the order book until every acknowledged sell is
+        filled/terminal or the timeout passes. Returns
+        {order_id: {qty, filled_qty, avg_price, status, settled}}."""
+        wanted: dict[str, int] = {}
+        for res in sell_results:
+            if res.ok and res.order_id:
+                wanted[str(res.order_id)] = int(res.request.qty)
+        status: dict[str, dict] = {
+            oid: {"qty": q, "filled_qty": 0, "avg_price": None,
+                  "status": "pending", "settled": False}
+            for oid, q in wanted.items()
+        }
+        if not wanted:
+            return status
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+        def _num(row: dict, *keys: str) -> float:
+            for k in keys:
+                try:
+                    v = float(row.get(k) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if v:
+                    return v
+            return 0.0
+
+        while True:
+            try:
+                rows = self._order_book_rows()
+            except KotakSessionExpiredError as e:
+                for st in status.values():
+                    st.update(status="session-expired", error=str(e)[:200])
+                break
+            except Exception:
+                rows = []  # transient read failure: keep polling till deadline
+            by_id = {str(r.get("nOrdNo")): r for r in rows if r.get("nOrdNo")}
+            all_settled = True
+            for oid, qty in wanted.items():
+                row = by_id.get(oid)
+                if not row:
+                    all_settled = False
+                    continue
+                filled = int(_num(row, "fldQty", "filledQty", "qtyTraded", "tradedQty"))
+                avg = _num(row, "avgPrc", "avgPrice", "averagePrice")
+                ordst = str(row.get("ordSt") or row.get("status") or row.get("stat") or "").lower()
+                settled = filled >= qty or any(
+                    w in ordst for w in ("reject", "cancel", "expir", "complete", "closed"))
+                status[oid].update(filled_qty=filled,
+                                   avg_price=avg or None,
+                                   status=ordst or "unknown",
+                                   settled=settled)
+                if not settled:
+                    all_settled = False
+            if all_settled or time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.01, min(float(poll_s or 0.01),
+                                     max(0.0, deadline - time.monotonic()))))
+        return status
+
+    def place_rebalance_orders(
+        self,
+        requests: list[OrderRequest],
+        *,
+        use_limit_touch: bool = True,
+        reference_prices: dict[str, float] | None = None,
+        max_stale_pct: float = 0.5,
+        tag: str = "trador",
+        sell_fill_timeout_s: float = 60.0,
+        poll_interval_s: float = 2.0,
+    ) -> list[OrderResult]:
+        """Two-phase rebalance execution: SELLS first, wait for fills, BUYS.
+
+        Sells are placed first (limit-at-touch at the best bid, or market).
+        Their order-book fills are then polled (read-only) until every
+        acknowledged sell is fully filled or terminal. BUYs are sent ONLY
+        after all sells have fully filled, so realised sell proceeds --
+        the actual fill value of the previous trador holdings sold,
+        including any profit over avg cost -- are credited in the broker
+        margin before the buys are sized/checked against cash. If sells
+        do not fully fill within the timeout (or a sell was not
+        acknowledged), buys are NOT sent and are reported as skipped:
+        never assume proceeds that have not actually filled.
+
+        Every order is still attempted exactly once (polling is read-only;
+        no order retries). Results are returned sells-first, then buys.
+        """
+        sells = [r for r in requests if r.side == "SELL"]
+        buys = [r for r in requests if r.side != "SELL"]
+
+        def _place_batch(batch: list[OrderRequest]) -> list[OrderResult]:
+            if use_limit_touch:
+                return self._place_limit_at_touch_batch(
+                    batch, reference_prices, max_stale_pct=max_stale_pct, tag=tag)
+            out: list[OrderResult] = []
+            stopped = False
+            for req in batch:
+                if stopped:
+                    out.append(OrderResult(
+                        req, False, None,
+                        "skipped: batch stopped (session expiry on an earlier order)"))
+                    continue
+                res = self.place_market_order(req)
+                out.append(res)
+                if "[reauth-required]" in (res.message or ""):
+                    stopped = True
+            return out
+
+        sell_results = _place_batch(sells)
+        fill_status = self._wait_for_sell_fills(
+            sell_results, timeout_s=sell_fill_timeout_s, poll_s=poll_interval_s)
+        for res in sell_results:
+            st = fill_status.get(str(res.order_id)) if res.order_id else None
+            if st:
+                _avg = f" @ avg {st['avg_price']:.2f}" if st.get("avg_price") else ""
+                res.message = (f"{res.message} | fill {st['filled_qty']}/{st['qty']}"
+                               f"{_avg} ({st['status']})").strip(" |")
+        fully_filled = all(
+            res.ok and res.order_id
+            and fill_status.get(str(res.order_id), {}).get("filled_qty", 0) >= int(res.request.qty)
+            for res in sell_results)
+        results: list[OrderResult] = list(sell_results)
+        if sells and not fully_filled:
+            _filled_n = sum(1 for res in sell_results
+                            if fill_status.get(str(res.order_id or ""), {}).get("filled_qty", 0)
+                            >= int(res.request.qty))
+            for req in buys:
+                results.append(OrderResult(
+                    req, False, None,
+                    f"skipped: buys NOT sent -- sells not fully filled "
+                    f"({_filled_n}/{len(sells)} sells filled); realised sell proceeds "
+                    f"(incl. profit on trador holdings sold) must credit first. "
+                    f"Reconcile the order book, then re-run the preview."))
+            return results
+        results.extend(_place_batch(buys))
         return results

@@ -297,6 +297,14 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 # limits balances are never consulted: sells fund buys
                 # within the holdings themselves.
                 _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+                # Unrealised P&L already inside that market-value capital
+                # (vs avg cost) -- it becomes realised buy funding when the
+                # sells fill at execution (see place_rebalance_orders).
+                _unrealised_pnl = sum(
+                    (prices[s] - float(_holdings[s].avg_price)) * q
+                    for s, q in current.items()
+                    if s in prices and _holdings.get(s) is not None
+                    and _holdings[s].avg_price)
                 if _holdings_value <= 0:
                     st.warning("No priced holdings to size buys from — this preview sizes orders "
                                "from holdings value only and does not use available cash.")
@@ -312,6 +320,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 st.session_state["kotak_preview"] = {
                     "orders": _built_orders, "target": target, "asof": asof_date,
                     "holdings_value": float(_holdings_value),
+                    "unrealised_pnl": float(_unrealised_pnl),
                     "excluded": sorted(_excluded),
                     "excluded_holdings": _holdings,
                     "key": _preview_key,
@@ -370,8 +379,10 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     _net = buy_v - sell_v
     # Holdings-only view: no demat cash/limits anywhere in this preview.
     _holdings_value = float(preview.get("holdings_value") or 0.0)
+    _unrealised_pnl = float(preview.get("unrealised_pnl") or 0.0)
     _summary = pd.DataFrame([
         {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy})": f"{_holdings_value:,.0f}"},
+        {"Item": "…of which unrealised P&L vs avg cost (realises on sell)", f"Amount ({_ccy})": f"{_unrealised_pnl:,.0f}"},
         {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy})": f"{sell_v:,.0f}"},
         {"Item": "Buy orders (est. cost)", f"Amount ({_ccy})": f"{buy_v:,.0f}"},
         {"Item": "Net (buys − sells)", f"Amount ({_ccy})": f"{_net:,.0f}"},
@@ -404,10 +415,14 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         "Execution style",
         ["Limit at touch (recommended)", "Market"],
         index=0, horizontal=True,
-        help="Limit at touch: each order is priced from a FRESH quote fetched immediately "
-             "before sending (buys at best ask, sells at best bid, tick-rounded), one by "
-             "one, stopping the batch if a quote is missing or >0.5% stale vs the preview "
-             "price. Market: fire-and-forget at prevailing prices (rejected when no LTP).",
+        help="Limit at touch = priced at the top of the book from a FRESH quote fetched "
+             "immediately before sending (sells at best bid, buys at best ask, "
+             "tick-rounded), one by one, stopping the batch if a quote is missing or "
+             ">0.5% stale vs the preview price. Either style runs SELLS FIRST and sends "
+             "buys only after sell fills confirm, so realised sell proceeds (including "
+             "profit on the trador holdings sold) fund the buys; if sells don't fill, "
+             "buys are not sent. Market: fire-and-forget at prevailing prices "
+             "(rejected when no LTP).",
     )
     confirm = st.checkbox(
         "I confirm this dashboard runs on my Kotak-whitelisted static-IP host, "
@@ -422,11 +437,16 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             return f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}"
         _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag=_uniq_tag(r))
                  for r in orders.itertuples()]
-        if order_type_choice.startswith("Limit"):
-            _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
-            _exec = client.place_limit_orders_at_touch(_reqs, reference_prices=_ref)
-        else:
-            _exec = [client.place_market_order(q) for q in _reqs]
+        # Two-phase execution: sells first, wait for fills (proceeds incl.
+        # profit on trador holdings sold credit in broker margin), then buys.
+        # Buys are NOT sent if sells don't fully fill (see adapter).
+        with st.spinner("Placing sells first; buys follow only after sell fills confirm..."):
+            if order_type_choice.startswith("Limit"):
+                _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+                _exec = client.place_rebalance_orders(
+                    _reqs, use_limit_touch=True, reference_prices=_ref)
+            else:
+                _exec = client.place_rebalance_orders(_reqs, use_limit_touch=False)
         results = []
         for res in _exec:
             r = res.request
@@ -441,9 +461,10 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             _force_reauth("Kotak rejected the session during order placement — "
                           "reconnect (fresh TOTP+MPIN) before placing anything else. "
                           "Check the order book for any orders that did go through.")
-        st.warning("Each order attempted exactly once. Reconcile fills in the Kotak order book — "
-                   "failed/ambiguous orders are NOT retried automatically. Limit orders may stay "
-                   "open if the touch moves away. Then refresh holdings.")
+        st.warning("Each order attempted exactly once; buys were sent only after sells filled. "
+                   "Reconcile fills in the Kotak order book — failed/ambiguous orders are NOT "
+                   "retried automatically. Limit orders may stay open if the touch moves away. "
+                   "Then refresh holdings.")
 st.caption(
     "Cross-sectional momentum: rank stocks by trailing return, go long the top N "
     "equal-weighted, rebalance periodically."

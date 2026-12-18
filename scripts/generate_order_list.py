@@ -170,11 +170,14 @@ def main() -> None:
             _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty),
                                   tag=f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}")
                      for r in orders.itertuples()]
-            if getattr(args, "limit_touch", False):
-                _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
-                _results = broker.place_limit_orders_at_touch(_reqs, reference_prices=_ref, tag="trador")
-            else:
-                _results = [broker.place_market_order(q) for q in _reqs]
+            # Two-phase rebalance: sells first, wait for fills/proceeds
+            # (incl. profit on trador holdings sold), then buys. Buys are
+            # not sent unless sells fully fill.
+            _use_touch = bool(getattr(args, "limit_touch", False))
+            _ref = ({r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+                    if _use_touch else None)
+            _results = broker.place_rebalance_orders(
+                _reqs, use_limit_touch=_use_touch, reference_prices=_ref)
             for res in _results:
                 r = res.request
                 _px = f" @ {r.price:.2f}" if r.price else ""

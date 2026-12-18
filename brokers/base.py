@@ -9,12 +9,14 @@ Conventions (broker-neutral):
 - Symbols are bare NSE symbols (RELIANCE); adapters map to their own
   trading-symbol format internally.
 - Quantities are share counts (int); prices are floats in INR.
-- Market orders only for now (CNC delivery unless overridden), matching
-  the monthly-rebalance use case. Limit placement is sequential: fetch a
-  fresh quote per order immediately before sending, price buys at the
-  best ask and sells at the best bid (rounded to the 0.05 tick in the
-  aggressive direction), and stop the batch if the quote is stale or
-  missing so a local-close fallback price is never traded blindly.
+- CNC delivery unless overridden, matching the monthly-rebalance use
+  case. Limit placement is sequential ("at touch"): fetch a fresh quote
+  per order immediately before sending, price buys at the best ask and
+  sells at the best bid (rounded to the 0.05 tick in the aggressive
+  direction), and stop the batch if the quote is stale or missing so a
+  local-close fallback price is never traded blindly. Full rebalances
+  run sells-first: buys are sent only after sell fills confirm, so
+  realised sell proceeds (incl. profit on holdings sold) fund the buys.
 """
 from __future__ import annotations
 
