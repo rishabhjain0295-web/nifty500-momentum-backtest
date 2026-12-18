@@ -240,27 +240,86 @@ class SnapTradeClient:
         if self._accounts_cache is None:
             data = self._api("GET", "/accounts/all")
             rows = data.get("results") if isinstance(data, dict) else data
-            self._accounts_cache = [r for r in (rows or []) if isinstance(r, dict)] \
+            self._accounts_cache = [r for r in (rows or []) if isinstance(r, dict)
+                                    and str(r.get("status") or "open").lower()
+                                    not in ("closed", "inactive", "disabled", "terminated")] \
                 if isinstance(rows, list) else []
         return list(self._accounts_cache)
 
     @staticmethod
+    def _balance_amount(a: dict) -> float | None:
+        # Lite /accounts/all objects carry net_value {amount, currency};
+        # full Account objects carry balance.total {amount, currency}.
+        for src in (a.get("net_value"), (a.get("balance") or {}).get("total")
+                    if isinstance(a.get("balance"), dict) else None):
+            v = _f(src)
+            if v is not None:
+                return v
+        return None
+
+    @staticmethod
+    def _balance_currency(a: dict) -> str:
+        for src in (a.get("net_value"), (a.get("balance") or {}).get("total")
+                    if isinstance(a.get("balance"), dict) else None):
+            if isinstance(src, dict):
+                c = src.get("currency")
+                code = c.get("code") if isinstance(c, dict) else c
+                if code:
+                    return str(code).strip()
+        return ""
+
+    @staticmethod
     def account_label(a: dict) -> str:
-        name = a.get("name") or a.get("institution_name") or a.get("account_type") or "Account"
-        return f"{name} · …{str(a.get('id'))[-6:]}"
+        """Friendly selector label from the fields SnapTrade actually
+        returns on /accounts/all (lite objects): display_name
+        ('Wealthsimple Trade TFSA'), masked_account_number ('****zn3A'),
+        net_value — e.g. 'Wealthsimple Trade TFSA · ****zn3A · CAD 41,363'.
+        Falls back to full-Account fields (name/institution_name/number)."""
+        primary = str(a.get("display_name") or a.get("name") or "").strip()
+        inst = str(a.get("institution_name") or "").strip()
+        typ = str(a.get("raw_type") or a.get("account_category") or a.get("account_type") or "").strip()
+        if not primary:
+            primary = typ or "Account"
+        parts = [primary]
+        low = primary.lower()
+        if inst and inst.lower() not in low:
+            parts.append(inst)
+            low += " " + inst.lower()
+        if typ and typ.lower() not in low:
+            parts.append(typ)
+        masked = str(a.get("masked_account_number") or "").strip()
+        num = str(a.get("number") or "").strip()
+        if masked:
+            parts.append(masked if masked.startswith("*") else f"••{masked[-4:]}")
+        elif len(num) >= 4:
+            parts.append(f"••{num[-4:]}")
+        bal_amt = SnapTradeClient._balance_amount(a)
+        if bal_amt:
+            cur = SnapTradeClient._balance_currency(a)
+            parts.append(f"{cur} {bal_amt:,.0f}" if cur else f"{bal_amt:,.0f}")
+        return " · ".join(parts)
 
     def _resolve_account_id(self) -> str | None:
-        if self.account_id:
-            return str(self.account_id)
         accounts = self.get_accounts()
         if not accounts:
-            return None
-        for a in accounts:
+            return str(self.account_id) if self.account_id else None
+        by_id = {str(a.get("id")): a for a in accounts}
+        # Prefer the explicitly saved account -- unless it is unfunded while
+        # another linked account holds a balance (e.g. an auto-selected
+        # CARD/cash account saved before balances were considered), in
+        # which case default to the largest funded investment account.
+        if self.account_id and str(self.account_id) in by_id:
+            _mine = self._balance_amount(by_id[str(self.account_id)])
+            _best_amt = max((self._balance_amount(a) or 0.0) for a in accounts)
+            if _mine is None or _mine > 0 or not _best_amt:
+                return str(self.account_id)
+        def _score(a: dict):
             blob = json.dumps(a).lower()
-            if "wealthsimple" in blob:
-                self.account_id = str(a.get("id"))
-                return self.account_id
-        self.account_id = str(accounts[0].get("id"))
+            ws = 1 if "wealthsimple" in blob else 0
+            inv = 1 if str(a.get("kind") or "").lower() == "investment" else 0
+            return (ws, inv, self._balance_amount(a) or 0.0)
+        chosen = max(accounts, key=_score)
+        self.account_id = str(chosen.get("id"))
         return self.account_id
 
     def get_holdings(self) -> dict[str, Holding]:

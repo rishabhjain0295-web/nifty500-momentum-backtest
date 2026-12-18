@@ -223,6 +223,7 @@ with _c2:
         st.session_state.pop(_client_key, None)
         st.rerun()
 
+_selected_account_label = "Kotak Neo demat account"
 if _is_snap:
     try:
         _accounts = client.get_accounts()
@@ -230,8 +231,16 @@ if _is_snap:
         _accounts = []
         st.warning(f"Could not list accounts: {e}")
     if _accounts:
-        _labels = {client.account_label(a): str(a.get("id")) for a in _accounts}
+        _labels: dict[str, str] = {}
+        for _a in _accounts:
+            _lab = client.account_label(_a)
+            _base, _n = _lab, 2
+            while _lab in _labels:
+                _lab = f"{_base} ({_n})"
+                _n += 1
+            _labels[_lab] = str(_a.get("id"))
         _cur = next((k for k, v in _labels.items() if v == str(client._resolve_account_id())), list(_labels)[0])
+        _selected_account_label = _cur
         _picked = st.selectbox("SnapTrade account", list(_labels), index=list(_labels).index(_cur))
         if _labels[_picked] != str(client._resolve_account_id()):
             client.account_id = _labels[_picked]
@@ -261,7 +270,8 @@ if _cash is not None:
     st.caption(f"Available cash / buying power: {_ccy} {_cash:,.2f}")
 
 if not holdings:
-    st.info("No holdings in this account (or the account is empty).")
+    st.info(f"No holdings in {_selected_account_label} (or the account is empty). "
+            "If you expected positions, pick a different account above.")
     st.stop()
 
 try:
@@ -285,6 +295,7 @@ _df = pd.DataFrame(_rows)
 _total = float(_df["Market value"].sum(skipna=True))
 _df["Weight %"] = (_df["Market value"] / _total * 100) if _total > 0 else 0.0
 _tagged_total = float(_df.loc[_df["Do not trade"], "Market value"].sum(skipna=True))
+st.markdown(f"**Holdings in {_selected_account_label}**")
 st.caption(
     f"{len(_df)} positions · total {_ccy} {_total:,.0f} · "
     f"tradeable (trador) {_ccy} {_total - _tagged_total:,.0f} · "

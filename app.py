@@ -984,7 +984,14 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital):
         _accounts = []
         st.warning(f"Could not list accounts: {e}")
     if _accounts:
-        _acc_labels = {client.account_label(a): str(a.get("id")) for a in _accounts}
+        _acc_labels: dict[str, str] = {}
+        for _a in _accounts:
+            _lab = client.account_label(_a)
+            _base_l, _n_l = _lab, 2
+            while _lab in _acc_labels:
+                _lab = f"{_base_l} ({_n_l})"
+                _n_l += 1
+            _acc_labels[_lab] = str(_a.get("id"))
         _cur_label = next((k for k, v in _acc_labels.items() if v == str(client._resolve_account_id())),
                           list(_acc_labels)[0])
         _picked = st.selectbox("SnapTrade account", list(_acc_labels),
