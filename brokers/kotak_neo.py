@@ -372,7 +372,7 @@ class KotakNeoClient:
                     close_price = None
                 out[sym] = Holding(sym, qty,
                                    float(avg) if avg is not None else None,
-                                   close_price if close_price and close_price > 0 else None)
+                                   close_price=close_price if close_price and close_price > 0 else None)
         return apply_do_not_trade(out)
 
     def get_limits(self) -> Limits:

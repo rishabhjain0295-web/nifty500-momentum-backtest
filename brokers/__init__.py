@@ -1,5 +1,6 @@
-"""Broker adapters (Indian exchanges only for now). See brokers.base for
-the protocol and docs/KOTAK_NEO_PLAN.md for the Kotak connection design.
+"""Broker adapters: Kotak Neo (India) + Wealthsimple (Canada). See
+brokers.base for the protocol, docs/KOTAK_NEO_PLAN.md for Kotak, and
+brokers/wealthsimple.py for the (unofficial) Wealthsimple connection.
 Add a broker = add one module implementing BrokerClient + register here.
 """
 from brokers.base import BrokerClient, Holding, Limits, OrderRequest, OrderResult
@@ -11,6 +12,13 @@ try:  # optional dependency (official SDK needs Python >= 3.10); REST fallback n
     from brokers.kotak_neo import KotakNeoClient
 
     BROKERS["kotak_neo"] = KotakNeoClient
+except Exception:  # pragma: no cover - missing requests/pyotp
+    pass
+
+try:  # REST + pyotp only (curl_cffi used opportunistically if installed)
+    from brokers.wealthsimple import WealthsimpleClient
+
+    BROKERS["wealthsimple"] = WealthsimpleClient
 except Exception:  # pragma: no cover - missing requests/pyotp
     pass
 

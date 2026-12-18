@@ -42,7 +42,7 @@ class ManualBrokerClient:
                 out[sym] = Holding(
                     sym, qty,
                     float(avg) if avg not in (None, "") else None,
-                    float(close) if close not in (None, "") else None,
+                    close_price=float(close) if close not in (None, "") else None,
                 )
         return apply_do_not_trade(out)
 

@@ -491,6 +491,339 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                    "Reconcile fills in the Kotak order book — failed/ambiguous orders are NOT "
                    "retried automatically. Limit orders may stay open if the touch moves away. "
                    "Then refresh holdings.")
+
+
+@st.dialog("Place orders — Wealthsimple", width="large", on_dismiss=_clear_kotak_dialog_flag)
+def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
+    """Connect-to-Wealthsimple + preview + execute flow (Canada universes).
+
+    Mirror of the Kotak Neo dialog for TSX/CADR trading: credentials are
+    asked HERE (email + password + TOTP secret seed), remembered on this
+    host (0600, gitignored) with the OAuth session, preview auto-builds vs
+    LIVE Wealthsimple holdings (sized on trador holdings value only --
+    cash ignored, do-not-trade tags shared with the Kotak store), and
+    execution is two-phase (sells first, buys only after fills, gated to
+    realised proceeds). Wealthsimple has no official public API -- this
+    uses its unofficial web API via brokers/wealthsimple.py; local only.
+    """
+    from brokers.wealthsimple import (
+        DEFAULT_CLIENT_ID as _WS_DEFAULT_CLIENT_ID,
+        WealthsimpleSessionExpiredError,
+        clear_session_cache as _ws_clear_session,
+        load_creds_cache as _ws_load_creds,
+        load_session_cache as _ws_load_session,
+        save_creds_cache as _ws_save_creds,
+    )
+
+    st.session_state["kotak_dialog_rerun_token"] = False
+
+    def _ws_rerun() -> None:
+        st.session_state["show_kotak_dialog"] = True
+        st.session_state["kotak_dialog_rerun_token"] = True
+        st.rerun()
+
+    def _force_reauth_ws(message: str) -> None:
+        _c = st.session_state.pop("ws_client", None)
+        try:
+            if _c is not None:
+                _c.session = None
+        except Exception:
+            pass
+        _ws_clear_session()
+        st.session_state.pop("ws_preview", None)
+        st.session_state["ws_auth_error"] = message
+        _ws_rerun()
+
+    _ccy_ws = currency_for_universe(universe_label)
+    st.caption(
+        "Target = current holdings above (after the last completed rebalance). "
+        "Wealthsimple access uses its unofficial web API (no public developer API) -- "
+        "local host only. Entered credentials/tokens are saved on this host "
+        "(gitignored, 0600) and restored on reopen; re-authentication is only "
+        "required when Wealthsimple rejects the session. Orders are sized on "
+        "trador holdings value only (cash ignored), sells first, buys only "
+        "after sell fills."
+    )
+
+    client = st.session_state.get("ws_client")
+    if client is None:
+        _disk_creds = _ws_load_creds()
+        _saved = {**_disk_creds, **(st.session_state.get("ws_creds") or {})}
+
+        def _prefill_ws(env_key, default=""):
+            import os as _os
+            return str(_saved.get(env_key) or _os.environ.get(env_key) or default)
+
+        _restored_session = _ws_load_session(
+            _prefill_ws("WS_EMAIL"), _prefill_ws("WS_CLIENT_ID", _WS_DEFAULT_CLIENT_ID))
+        if _restored_session:
+            try:
+                _restored = get_broker(
+                    "wealthsimple",
+                    email=_prefill_ws("WS_EMAIL"), password=_prefill_ws("WS_PASSWORD"),
+                    totp_seed=_prefill_ws("WS_TOTP_SEED"),
+                    client_id=_prefill_ws("WS_CLIENT_ID", _WS_DEFAULT_CLIENT_ID),
+                    account_id=_prefill_ws("WS_ACCOUNT_ID"),
+                    session=_restored_session,
+                )
+                _restored.connect()
+                _restored.get_accounts()  # validation call
+                st.session_state["ws_client"] = _restored
+                st.session_state["ws_creds"] = _saved
+                _ws_rerun()
+            except WealthsimpleSessionExpiredError as _exp:
+                _ws_clear_session()
+                st.session_state["ws_auth_error"] = (
+                    f"Saved session was rejected — please re-authenticate. {_exp}")
+            except Exception:
+                st.caption("Could not validate the saved session just now — reconnect below if needed.")
+        client = st.session_state.get("ws_client")
+    if client is None:
+        if st.session_state.get("ws_auth_error"):
+            st.error(st.session_state.pop("ws_auth_error"))
+            st.caption("Your entered details have been restored below — fix what's needed and Connect again (re-auth).")
+        with st.form("ws_connect_form"):
+            email = st.text_input("Wealthsimple email", value=_prefill_ws("WS_EMAIL"))
+            password = st.text_input("Password", value=_prefill_ws("WS_PASSWORD"), type="password")
+            totp_seed = st.text_input(
+                "TOTP secret seed (if 2FA enabled)", value=_prefill_ws("WS_TOTP_SEED"), type="password",
+                help="The Authenticator SETUP key (not the rotating 6-digit code). Leave blank if your "
+                     "account uses email/app approval instead -- you may need to approve the sign-in "
+                     "prompt in the Wealthsimple app when connecting.")
+            _r1, _r2 = st.columns(2)
+            with _r1:
+                _ws_client_id = st.text_input(
+                    "Client ID (advanced)", value=_prefill_ws("WS_CLIENT_ID", _WS_DEFAULT_CLIENT_ID),
+                    help="Defaults to the Wealthsimple Trade web client id.")
+            with _r2:
+                _ws_account_id = st.text_input(
+                    "Account ID (optional)", value=_prefill_ws("WS_ACCOUNT_ID"),
+                    help="Blank = auto-select the first open CAD account. Find IDs on the account selector after connecting.")
+            submitted = st.form_submit_button("Connect to Wealthsimple", width="stretch")
+        if submitted:
+            _entered = {
+                "WS_EMAIL": email.strip(), "WS_PASSWORD": password,
+                "WS_TOTP_SEED": totp_seed.strip(),
+                "WS_CLIENT_ID": _ws_client_id.strip() or _WS_DEFAULT_CLIENT_ID,
+                "WS_ACCOUNT_ID": _ws_account_id.strip(),
+            }
+            st.session_state["ws_creds"] = _entered
+            _ws_save_creds(_entered)
+            try:
+                client = get_broker(
+                    "wealthsimple", email=email.strip(), password=password,
+                    totp_seed=totp_seed.strip(),
+                    client_id=_entered["WS_CLIENT_ID"],
+                    account_id=_entered["WS_ACCOUNT_ID"] or None)
+                client.connect()
+                client.get_accounts()
+                client._resolve_account_id()
+                st.session_state["ws_client"] = client
+                st.session_state.pop("ws_preview", None)
+                st.success("Connected to Wealthsimple.")
+                _ws_rerun()
+            except Exception as e:
+                st.session_state["ws_auth_error"] = f"Connect failed: {e}"
+                _ws_rerun()
+        return
+
+    # Connected: account selector, then auto-preview vs live holdings.
+    st.success("Connected to Wealthsimple.")
+    try:
+        _accounts = client.get_accounts()
+    except WealthsimpleSessionExpiredError as e:
+        _force_reauth_ws(f"Session expired/rejected — please reconnect. {e}")
+        return
+    if _accounts:
+        _acc_labels = {
+            f"{a.get('nickname') or a.get('account_type')} · {a.get('base_currency') or ''} · …{str(a.get('id'))[-6:]}": str(a.get("id"))
+            for a in _accounts}
+        _cur_label = next((k for k, v in _acc_labels.items() if v == str(client._resolve_account_id())), list(_acc_labels)[0])
+        _picked = st.selectbox("Wealthsimple account", list(_acc_labels), index=list(_acc_labels).index(_cur_label))
+        if _acc_labels[_picked] != str(client._resolve_account_id()):
+            client.account_id = _acc_labels[_picked]
+            _merged = {**(st.session_state.get("ws_creds") or {}), "WS_ACCOUNT_ID": client.account_id}
+            st.session_state["ws_creds"] = _merged
+            _ws_save_creds(_merged)
+            st.session_state.pop("ws_preview", None)
+            _ws_rerun()
+    if st.button("Disconnect / logout", width="stretch"):
+        try:
+            client.logout()
+        except Exception:
+            pass
+        st.session_state.pop("ws_client", None)
+        st.session_state.pop("ws_preview", None)
+        _ws_rerun()
+        return
+
+    _preview_key = (tuple(target), str(asof_date), universe_label, str(client._resolve_account_id()))
+    _cached_preview = st.session_state.get("ws_preview")
+    if _cached_preview is None or _cached_preview.get("key") != _preview_key:
+        with st.spinner("Building preview vs your live Wealthsimple holdings..."):
+            try:
+                _holdings = client.get_holdings()
+                _excluded = {s for s, h in _holdings.items() if getattr(h, "do_not_trade", False)}
+                current = {s: h.qty for s, h in _holdings.items() if s not in _excluded}
+                all_syms = sorted(set(target) | set(current))
+                live_q = client.get_quotes(all_syms)
+                close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
+                last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
+                prices = {}
+                for s in all_syms:
+                    p = live_q.get(s) or last_c.get(s)
+                    if not p:
+                        h = _holdings.get(s)
+                        p = h.close_price if h is not None else None
+                    if p:
+                        prices[s] = float(p)
+                _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+                _unrealised_pnl = sum(
+                    (prices[s] - float(_holdings[s].avg_price)) * q
+                    for s, q in current.items()
+                    if s in prices and _holdings.get(s) is not None and _holdings[s].avg_price)
+                if _holdings_value <= 0:
+                    st.warning("No priced holdings to size buys from — this preview sizes orders "
+                               "from holdings value only and does not use available cash.")
+                _built_orders, _unpriced_targets = build_order_list(
+                    target, current, prices, float(_holdings_value), return_unpriced=True,
+                    excluded_symbols=_excluded)
+                if _unpriced_targets:
+                    st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
+                _unpriced_exits = sorted(s for s in current if s not in target and s not in prices)
+                if _unpriced_exits:
+                    st.warning(f"Held symbols with no reference price will be fully sold at market "
+                               f"(est. value unknown): {_unpriced_exits}")
+                st.session_state["ws_preview"] = {
+                    "orders": _built_orders, "target": target, "asof": asof_date,
+                    "holdings_value": float(_holdings_value),
+                    "unrealised_pnl": float(_unrealised_pnl),
+                    "excluded": sorted(_excluded),
+                    "excluded_holdings": _holdings,
+                    "key": _preview_key,
+                }
+            except WealthsimpleSessionExpiredError as e:
+                _force_reauth_ws(f"Session expired/rejected — please reconnect. {e}")
+            except Exception as e:
+                st.error(f"Preview failed: {e}")
+                if st.button("Retry preview", width="stretch", type="primary"):
+                    st.session_state.pop("ws_preview", None)
+                    _ws_rerun()
+                return
+
+    preview = st.session_state.get("ws_preview")
+    if preview is None:
+        st.caption("Building preview vs your live Wealthsimple holdings...")
+        return
+    _all_holdings = preview.get("excluded_holdings") or {}
+    _tagged = set(preview.get("excluded") or [])
+    if _all_holdings:
+        st.divider()
+        st.markdown("**Your holdings — tag “do not trade” to exclude a name from all future previews**")
+        _rows = [{"Symbol": _s, "Qty": _all_holdings[_s].qty, "Do not trade": _s in _tagged}
+                 for _s in sorted(_all_holdings)]
+        _edited = st.data_editor(
+            pd.DataFrame(_rows), key="ws_donottrade_editor", hide_index=True,
+            width="stretch", height=min(220, 60 + 32 * len(_rows)),
+            column_config={
+                "Symbol": st.column_config.TextColumn(disabled=True),
+                "Qty": st.column_config.NumberColumn(disabled=True),
+                "Do not trade": st.column_config.CheckboxColumn(default=False),
+            },
+        )
+        _new_tags = {str(r["Symbol"]).strip().upper() for _, r in _edited.iterrows() if bool(r["Do not trade"])}
+        if _new_tags != _tagged:
+            from brokers.do_not_trade import save_do_not_trade
+            save_do_not_trade(_new_tags)
+            st.session_state.pop("ws_preview", None)
+            st.info("Tags saved — rebuilding preview...")
+            _ws_rerun()
+    elif _tagged:
+        st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
+    orders = preview["orders"]
+    buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
+    sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
+    _net = buy_v - sell_v
+    _holdings_value = float(preview.get("holdings_value") or 0.0)
+    _unrealised_pnl = float(preview.get("unrealised_pnl") or 0.0)
+    _summary = pd.DataFrame([
+        {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy_ws})": f"{_holdings_value:,.0f}"},
+        {"Item": "…of which unrealised P&L vs avg cost (realises on sell)", f"Amount ({_ccy_ws})": f"{_unrealised_pnl:,.0f}"},
+        {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy_ws})": f"{sell_v:,.0f}"},
+        {"Item": "Buy orders (est. cost)", f"Amount ({_ccy_ws})": f"{buy_v:,.0f}"},
+        {"Item": "Net (buys − sells)", f"Amount ({_ccy_ws})": f"{_net:,.0f}"},
+        {"Item": "Est. holdings value after execution", f"Amount ({_ccy_ws})": f"{_holdings_value + _net:,.0f}"},
+    ])
+    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on trador holdings value {_ccy_ws} {_holdings_value:,.0f} (cash ignored)")
+    st.dataframe(_summary, hide_index=True, width="stretch")
+    if _net > 0:
+        st.caption(f"Buys exceed sell proceeds by {_ccy_ws} {_net:,.0f} vs the holdings base "
+                   "(e.g. unpriced exits sold at market, or price moves) — execution does not use cash to cover it.")
+    if len(orders):
+        st.divider()
+        st.markdown("**Orders (sells first, then buys)**")
+        st.dataframe(
+            orders.style.format({
+                "est_price": f"{_ccy_ws} {{:,.2f}}",
+                "est_value": f"{_ccy_ws} {{:,.0f}}",
+                "weightage_pct": "{:.2f}%",
+                "qty": "{:,}",
+            }),
+            hide_index=True, width="stretch", height=340,
+        )
+        st.download_button("Download order list (CSV)",
+                           orders.to_csv(index=False).encode("utf-8"),
+                           file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
+    else:
+        st.success("Portfolio already matches the target — no orders needed.")
+        return
+    order_type_choice = st.radio(
+        "Execution style",
+        ["Limit at touch (recommended)", "Market"],
+        index=0, horizontal=True,
+        help="Limit at touch: each order is priced from a FRESH quote fetched immediately "
+             "before sending (buys at best ask, sells at best bid, 0.01 tick), one by "
+             "one, stopping the batch if a quote is missing or >0.5% stale vs the preview "
+             "price. Either style runs SELLS FIRST and sends buys only after sell fills "
+             "confirm, gated to realised sale proceeds; if sells don't fill, buys are not sent.",
+    )
+    confirm = st.checkbox(
+        "I confirm this preview is correct and I want to place these orders now."
+    )
+    _btn_label = "🚀 Place limit orders at touch" if order_type_choice.startswith("Limit") else "🚀 Place market orders"
+    if st.button(_btn_label, disabled=not confirm, width="stretch", type="primary"):
+        import time as _time
+        def _uniq_tag_ws(r):
+            return f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}"
+        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag=_uniq_tag_ws(r))
+                 for r in orders.itertuples()]
+        with st.spinner("Placing sells first; buys follow only after sell fills confirm..."):
+            _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+            if order_type_choice.startswith("Limit"):
+                _exec = client.place_rebalance_orders(
+                    _reqs, use_limit_touch=True, reference_prices=_ref)
+            else:
+                _exec = client.place_rebalance_orders(
+                    _reqs, use_limit_touch=False, reference_prices=_ref)
+        results = []
+        for res in _exec:
+            r = res.request
+            results.append({"symbol": r.symbol, "side": r.side, "qty": int(r.qty),
+                            "price": r.price, "ok": res.ok,
+                            "order_id": res.order_id or "", "message": res.message})
+            st.write(f"{r.side} {r.symbol} x{int(r.qty)}"
+                     f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
+                     f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
+        st.session_state["broker_exec_results"] = results
+        if any("[reauth-required]" in (r["message"] or "") for r in results):
+            _force_reauth_ws("Wealthsimple rejected the session during order placement — "
+                             "reconnect before placing anything else. "
+                             "Check the order book for any orders that did go through.")
+        st.warning("Each order attempted exactly once; buys were sent only after sells filled. "
+                   "Reconcile fills in Wealthsimple — failed/ambiguous orders are NOT retried "
+                   "automatically. Limit orders may stay open if the touch moves away.")
+
+
 st.caption(
     "Cross-sectional momentum: rank stocks by trailing return, go long the top N "
     "equal-weighted, rebalance periodically."
@@ -1584,42 +1917,58 @@ else:
                          if is_weekly else f"As of {actual_last.date()}")
                 st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
                 st.dataframe(pd.DataFrame({"Symbol": last_holdings}), hide_index=True, height=300)
-                # --- Place orders via Kotak Neo (India only; see dialog) ---
-                if st.button("📋 Place orders (Kotak Neo)", key="place_orders_btn",
-                             disabled=is_non_india or last_holdings == ["GOLD"],
-                             help="Opens a dialog: connect to Kotak Neo (credentials asked "
-                                  "in the popup), the order preview vs your live holdings "
-                                  "builds automatically, then execute with confirmation. "
-                                  "Requires this host's IP whitelisted with Kotak."):
+                # --- Place orders: Kotak Neo (India) / Wealthsimple (Canada) ---
+                _is_ca_broker = is_ca_universe(universe_label)
+                _broker_label = "Wealthsimple" if _is_ca_broker else "Kotak Neo"
+                if st.button(f"📋 Place orders ({_broker_label})", key="place_orders_btn",
+                             disabled=is_us_universe(universe_label) or last_holdings == ["GOLD"],
+                             help="Opens a dialog: connect to the broker for this universe "
+                                  "(credentials asked in the popup), the order preview vs your "
+                                  "live holdings builds automatically, then execute with "
+                                  "confirmation. Kotak requires this host's IP whitelisted; "
+                                  "Wealthsimple uses its unofficial web API (local host only)."):
                     # Fresh diff every time the dialog is (re)opened: drop
                     # any cached preview so it auto-rebuilds from live
                     # holdings/quotes instead of re-showing the old one.
                     st.session_state.pop("kotak_preview", None)
+                    st.session_state.pop("ws_preview", None)
                     st.session_state["show_kotak_dialog"] = True
                     st.session_state["kotak_dialog_rerun_token"] = False
-                    _kotak_orders_dialog(
-                        target=last_holdings, asof_date=actual_last,
-                        n_stocks=n_stocks, capital=trade_log_capital,
-                    )
+                    if _is_ca_broker:
+                        _wealthsimple_orders_dialog(
+                            target=last_holdings, asof_date=actual_last,
+                            n_stocks=n_stocks, capital=trade_log_capital,
+                        )
+                    else:
+                        _kotak_orders_dialog(
+                            target=last_holdings, asof_date=actual_last,
+                            n_stocks=n_stocks, capital=trade_log_capital,
+                        )
                 elif (st.session_state.get("show_kotak_dialog")
                       and st.session_state.get("kotak_dialog_rerun_token")):
-                    # A FULL-app rerun caused by a dialog-internal
-                    # _dialog_rerun() (token set): reopen the dialog once.
-                    # The dialog consumes the token on entry.
-                    _kotak_orders_dialog(
-                        target=last_holdings, asof_date=actual_last,
-                        n_stocks=n_stocks, capital=trade_log_capital,
-                    )
+                    # A FULL-app rerun caused by a dialog-internal rerun
+                    # (token set): reopen the dialog once. The dialog
+                    # consumes the token on entry.
+                    if _is_ca_broker:
+                        _wealthsimple_orders_dialog(
+                            target=last_holdings, asof_date=actual_last,
+                            n_stocks=n_stocks, capital=trade_log_capital,
+                        )
+                    else:
+                        _kotak_orders_dialog(
+                            target=last_holdings, asof_date=actual_last,
+                            n_stocks=n_stocks, capital=trade_log_capital,
+                        )
                 elif st.session_state.get("show_kotak_dialog"):
                     # External rerun (index/universe change, page reload,
                     # other widgets) with no dialog rerun token: do NOT
                     # resurrect the popup -- clear the stale flag. (Closing
                     # via X also clears it via _clear_kotak_dialog_flag.)
                     st.session_state["show_kotak_dialog"] = False
-                if is_non_india:
-                    st.caption("Broker execution is India-only (Kotak Neo adapter); US/Canada universes use the Manual page/CSV lists.")
+                if is_us_universe(universe_label):
+                    st.caption("Broker execution: India = Kotak Neo, Canada (TSX/CDRs) = Wealthsimple. US universes use the Manual page/CSV lists.")
                 if st.session_state.get("broker_exec_results"):
-                    with st.expander("Last Kotak execution results"):
+                    with st.expander("Last broker execution results"):
                         st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
         else:
             st.caption("No rebalance has occurred yet with these parameters.")

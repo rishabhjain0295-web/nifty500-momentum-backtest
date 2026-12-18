@@ -11,6 +11,9 @@ order list (order_list_engine). Modes:
   --broker kotak_neo: live read (holdings) from Kotak Neo using
                     NEO_* env credentials; still preview-only unless
                     --execute is passed (guarded, see plan).
+  --broker wealthsimple: live read/execute on Wealthsimple Trade (Canada
+                    universes) using WS_* env / dialog-saved credentials;
+                    unofficial web API, preview-only unless --execute.
 
 Examples:
   python scripts/generate_order_list.py --universe "Nifty 500"  # sized on holdings value (default)
@@ -70,7 +73,7 @@ def target_portfolio(universe: str, n_stocks: int, lookback: int, skip: int,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--broker", default="manual", help="manual | kotak_neo (see brokers/)")
+    ap.add_argument("--broker", default="manual", help="manual | kotak_neo | wealthsimple (see brokers/)")
     ap.add_argument("--universe", default="Nifty 500")
     ap.add_argument("--capital", type=float, default=None,
                     help="sizing-capital override; default (unset) = total value of current "
