@@ -284,6 +284,21 @@ def topup_stocks():
     print(f"  {len(symbols) - len(failed)} refreshed, {len(failed)} failed (kept as-is).")
     if failed:
         print("  Failed:", failed[:20], "..." if len(failed) > 20 else "")
+    # Self-heal hourly symbols in the universe but with no file yet (e.g.
+    # CDRs added to tsxcomposite.csv after the bootstrapped zip was
+    # packaged): download_market fetches ONLY missing files, so new names
+    # actually ship in the re-uploaded zip instead of staying absent forever.
+    try:
+        _files, _fmt, _failed_name = hoc.MARKETS[out_dir.name]
+        _missing = [s for s in hoc.symbols_for(_files)
+                    if not (out_dir / f"{s}.csv").exists()]
+    except Exception as e:
+        print(f"  WARNING: could not check missing hourly symbols: {e}")
+        _missing = []
+    if _missing:
+        print(f"  {len(_missing)} universe symbols missing hourly files "
+              f"{_missing[:10]}{'...' if len(_missing) > 10 else ''} -- downloading those only...")
+        hoc.download_market(out_dir.name, _files, _fmt, _failed_name)
 
 
 def topup_us_stocks():
@@ -310,6 +325,21 @@ def topup_us_stocks():
     print(f"  {len(symbols) - len(failed)} refreshed, {len(failed)} failed (kept as-is).")
     if failed:
         print("  Failed:", failed[:20], "..." if len(failed) > 20 else "")
+    # Self-heal (see _topup_hourly_market): universe symbols whose price
+    # file is missing from the bootstrapped zip -- notably the CAD-hedged
+    # CDRs merged into tsxcomposite.csv -- get a full-history download
+    # (missing files only) so they ship in the re-uploaded us_stocks.zip.
+    try:
+        import download_us_data
+        _missing = [s for s in download_us_data.us_universe_symbols()
+                    if not (US_STOCKS_DIR / f"{s}.csv").exists()]
+    except Exception as e:
+        print(f"  WARNING: could not check missing US symbols: {e}")
+        _missing = []
+    if _missing:
+        print(f"  {len(_missing)} universe symbols missing price files "
+              f"{_missing[:10]}{'...' if len(_missing) > 10 else ''} -- downloading those only...")
+        download_us_data.download_stocks()
 
 
 def topup_ca_stocks():
@@ -334,6 +364,23 @@ def topup_ca_stocks():
     print(f"  {len(symbols) - len(failed)} refreshed, {len(failed)} failed (kept as-is).")
     if failed:
         print("  Failed:", failed[:20], "..." if len(failed) > 20 else "")
+    # Self-heal (see _topup_hourly_market): Canada 500 IS the S&P/TSX
+    # Composite INCLUDING the CAD-hedged CDRs (tsxcomposite.csv merges all
+    # 40 CDR tickers in). Top-up alone only touches existing files, so a
+    # CDR/-name missing from the bootstrapped ca_stocks.zip would never
+    # ship. download_stocks() fetches ONLY missing files (full history);
+    # the synthetic-CDR step later in main() anchors any new CDR file.
+    try:
+        import download_ca_data
+        _missing = [s for s in download_ca_data.ca_universe_symbols()
+                    if not (CA_STOCKS_DIR / f"{s}.csv").exists()]
+    except Exception as e:
+        print(f"  WARNING: could not check missing CA symbols: {e}")
+        _missing = []
+    if _missing:
+        print(f"  {len(_missing)} universe symbols missing price files "
+              f"{_missing[:10]}{'...' if len(_missing) > 10 else ''} -- downloading those only...")
+        download_ca_data.download_stocks()
 
 
 def topup_indices():
