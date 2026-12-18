@@ -103,13 +103,20 @@ def build_order_list(
             # return_unpriced for the caller to warn about.
             continue
         else:
-            # Held, non-target, unpriced: exit the full held quantity as a
-            # market order (needs no price). Est. value unknown (0).
+            # Held, non-target: exit the full held quantity. Priced when a
+            # reference price exists (previous behaviour forced est 0.0 and
+            # EXIT-UNPRICED even for priced names -- summary totals were
+            # understated); truly unpriced exits keep est 0.0 + suffix.
             if held == 0:
                 continue
             side, qty = "SELL", held
-            reason = "EXIT-UNPRICED"
-            est_price, est_value = 0.0, 0.0
+            if has_price:
+                _p = float(raw_price)  # type: ignore[arg-type]
+                reason = "EXIT"
+                est_price, est_value = round(_p, 2), round(qty * _p, 2)
+            else:
+                reason = "EXIT-UNPRICED"
+                est_price, est_value = 0.0, 0.0
         if sym in priced_set:
             _tq = int(per_name_value // float(raw_price))  # type: ignore[arg-type]
             weightage_pct = round(_tq * float(raw_price) / capital * 100.0, 2) if capital else 0.0

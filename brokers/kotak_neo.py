@@ -151,11 +151,18 @@ class KotakNeoClient:
         """session: pre-authenticated dict {token, sid, base_url} (skips login;
         mainly for tests). Otherwise credentials fall back to NEO_* env vars:
         NEO_CONSUMER_KEY, NEO_MOBILE_NUMBER, NEO_UCC, NEO_MPIN, NEO_TOTP_SEED."""
-        self.consumer_key = consumer_key or os.environ.get("NEO_CONSUMER_KEY")
-        self.mobile = mobile or os.environ.get("NEO_MOBILE_NUMBER")
-        self.ucc = ucc or os.environ.get("NEO_UCC")
-        self.mpin = mpin or os.environ.get("NEO_MPIN")
-        self.totp_seed = totp_seed or os.environ.get("NEO_TOTP_SEED")
+        # Precedence: explicit args > NEO_* env vars > persisted dialog
+        # creds file (so the CLI works after a dialog login without env set).
+        _disk = {}
+        try:
+            _disk = load_creds_cache()
+        except Exception:
+            pass
+        self.consumer_key = consumer_key or os.environ.get("NEO_CONSUMER_KEY") or _disk.get("NEO_CONSUMER_KEY")
+        self.mobile = mobile or os.environ.get("NEO_MOBILE_NUMBER") or _disk.get("NEO_MOBILE_NUMBER")
+        self.ucc = ucc or os.environ.get("NEO_UCC") or _disk.get("NEO_UCC")
+        self.mpin = mpin or os.environ.get("NEO_MPIN") or _disk.get("NEO_MPIN")
+        self.totp_seed = totp_seed or os.environ.get("NEO_TOTP_SEED") or _disk.get("NEO_TOTP_SEED")
         self.session = session  # {"token":..., "sid":..., "base_url":...}
         self._sdk = None        # lazy official-SDK client (session-only use)
 
@@ -350,7 +357,12 @@ class KotakNeoClient:
                 df = _pd.read_csv(_io.BytesIO(cache.read_bytes()), low_memory=False)
                 df.columns = [str(c).strip() for c in df.columns]
                 name_col = next((c for c in df.columns if c.lower() == "psymbolname"), None)
-                tok_col = next((c for c in df.columns if "contracttoken" in c.lower()), None)
+                # The instrument token is pSymbol (first column of the real
+                # nse_cm master: RELIANCE -> 2885). There is NO
+                # pContractToken column -- looking for one silently produced
+                # an empty map and zero quotes (found 2026-12-18).
+                tok_col = next((c for c in df.columns if c.lower() == "psymbol"), None) \
+                    or next((c for c in df.columns if "contracttoken" in c.lower()), None)
                 if name_col and tok_col:
                     return {str(r[name_col]).strip().upper(): str(r[tok_col]).strip()
                             for _, r in df.iterrows() if str(r[name_col]).strip()}

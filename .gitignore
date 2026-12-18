@@ -25,3 +25,4 @@ refresh_weekly_log.txt
 download_upstox_30min_log.txt
 backfill_upstox_30min_log.txt
 download_mutual_funds_log.txt
+.streamlit/kotak_scrip/
