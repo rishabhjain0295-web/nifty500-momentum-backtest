@@ -99,7 +99,14 @@ def fmt_ratio(x: float) -> str:
 st.title(f"{_universe_for_title} Momentum Backtest")
 
 
-@st.dialog("Place orders — Kotak Neo", width="large")
+def _clear_kotak_dialog_flag() -> None:
+    # on_dismiss callback: closing the dialog (X) clears the open-flag so a
+    # later rerun (index change, reload) cannot resurrect the popup.
+    st.session_state["show_kotak_dialog"] = False
+    st.session_state["kotak_dialog_rerun_token"] = False
+
+
+@st.dialog("Place orders — Kotak Neo", width="large", on_dismiss=_clear_kotak_dialog_flag)
 def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     """Connect-to-Kotak + preview + execute flow (India universes only).
 
@@ -122,6 +129,17 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         save_creds_cache,
     )
 
+    # Consume any one-shot rerun token on entry (see the main-page gate):
+    # dialog-internal reruns set it so a full-app rerun reopens THIS dialog
+    # exactly once, while external reruns (index change, page reload) find
+    # it consumed/False and must not resurrect the popup.
+    st.session_state["kotak_dialog_rerun_token"] = False
+
+    def _dialog_rerun() -> None:
+        st.session_state["show_kotak_dialog"] = True
+        st.session_state["kotak_dialog_rerun_token"] = True
+        st.rerun()
+
     st.caption(
         "Target = current holdings above (after the last completed rebalance). "
         "Entered credentials are saved on this host (gitignored, 0600) and "
@@ -143,7 +161,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         clear_session_cache()
         st.session_state.pop("kotak_preview", None)
         st.session_state["kotak_auth_error"] = message
-        st.rerun()
+        _dialog_rerun()
 
     client = st.session_state.get("kotak_client")
     if client is None:
@@ -179,7 +197,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 _restored.get_holdings()  # validation call (empty demat -> {} is fine)
                 st.session_state["kotak_client"] = _restored
                 st.session_state["kotak_creds"] = _saved
-                st.rerun()
+                _dialog_rerun()
             except KotakSessionExpiredError as _exp:
                 clear_session_cache()
                 st.session_state["kotak_auth_error"] = (
@@ -239,10 +257,10 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 st.session_state["kotak_client"] = client
                 st.session_state.pop("kotak_preview", None)
                 st.success("Connected. Session valid for today only.")
-                st.rerun()
+                _dialog_rerun()
             except Exception as e:
                 st.session_state["kotak_auth_error"] = f"Connect failed: {e}"
-                st.rerun()
+                _dialog_rerun()
         return
 
     # Connected: preview against live holdings, then guarded execution.
@@ -254,7 +272,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             pass
         st.session_state.pop("kotak_client", None)
         st.session_state.pop("kotak_preview", None)
-        st.rerun()
+        _dialog_rerun()
         return
 
     # Auto-build the preview as soon as we're connected -- no manual
@@ -331,7 +349,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 st.error(f"Preview failed: {e}")
                 if st.button("Retry preview", width="stretch", type="primary"):
                     st.session_state.pop("kotak_preview", None)
-                    st.rerun()
+                    _dialog_rerun()
                 return
 
     preview = st.session_state.get("kotak_preview")
@@ -370,7 +388,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
             # with the new tags applied (no manual regenerate step).
             st.session_state.pop("kotak_preview", None)
             st.info("Tags saved — rebuilding preview...")
-            st.rerun()
+            _dialog_rerun()
     elif _tagged:
         st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
     orders = preview["orders"]
@@ -546,8 +564,8 @@ with st.sidebar:
     if is_weekly:
         hold_months = st.slider("Rebalancing period (weeks)", min_value=1, max_value=6, value=1, step=1)
         lookback_months = st.slider(
-            "Trailing return lookback (weeks)", min_value=4, max_value=104, value=52, step=1,
-            help="52 weeks is roughly a 12-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
+            "Trailing return lookback (weeks)", min_value=4, max_value=104, value=48, step=1,
+            help="48 weeks is roughly an 11-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
@@ -754,11 +772,14 @@ with st.sidebar:
     debt_ratio_series = None
     if universe_label == "Canada 500":
         use_debt_filter = st.checkbox(
-            "Debt-ratio filter (Canada 500)", value=True,
+            "Debt-ratio filter (Canada 500)", value=False,
+            key=f"debt_filter_{'weekly' if is_weekly else 'monthly'}",
             help="Excludes TSX names whose latest-annual debt ratio is at/above the "
                  "threshold below, before ranking. CDRs and names without balance-sheet "
                  "data are exempt (fail-open). Current snapshot applied across all "
-                 "history, like the universe lists -- not point-in-time fundamentals."
+                 "history, like the universe lists -- not point-in-time fundamentals. "
+                 "Off by default in both Monthly and Weekly modes -- turn on to apply "
+                 "(separate toggle state per frequency)."
         )
         if use_debt_filter:
             debt_metric = st.selectbox(
@@ -1500,7 +1521,15 @@ else:
                 st.caption(f"As of {actual_last.date()} (last completed rebalance)")
                 st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
             else:
-                st.caption(f"As of {actual_last.date()} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
+                # Weekly: show both the actual last trading day the prices
+                # printed on AND the Friday period-end label it belongs to
+                # (e.g. data ending Wed Dec-09 sits in the week ending Fri
+                # Dec-11) -- otherwise "As of <Wed>" looks like a midweek
+                # rebalance that never happened.
+                _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
+                         f"week ending {last_date.date()} {last_date.day_name()})"
+                         if is_weekly else f"As of {actual_last.date()}")
+                st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
                 st.dataframe(pd.DataFrame({"Symbol": last_holdings}), hide_index=True, height=300)
                 # --- Place orders via Kotak Neo (India only; see dialog) ---
                 if st.button("📋 Place orders (Kotak Neo)", key="place_orders_btn",
@@ -1509,21 +1538,36 @@ else:
                                   "in the popup), the order preview vs your live holdings "
                                   "builds automatically, then execute with confirmation. "
                                   "Requires this host's IP whitelisted with Kotak."):
-                    st.session_state["show_kotak_dialog"] = True
                     # Fresh diff every time the dialog is (re)opened: drop
                     # any cached preview so it auto-rebuilds from live
                     # holdings/quotes instead of re-showing the old one.
                     st.session_state.pop("kotak_preview", None)
+                    st.session_state["show_kotak_dialog"] = True
+                    st.session_state["kotak_dialog_rerun_token"] = False
+                    _kotak_orders_dialog(
+                        target=last_holdings, asof_date=actual_last,
+                        n_stocks=n_stocks, capital=trade_log_capital,
+                    )
+                elif (st.session_state.get("show_kotak_dialog")
+                      and st.session_state.get("kotak_dialog_rerun_token")):
+                    # A FULL-app rerun caused by a dialog-internal
+                    # _dialog_rerun() (token set): reopen the dialog once.
+                    # The dialog consumes the token on entry.
+                    _kotak_orders_dialog(
+                        target=last_holdings, asof_date=actual_last,
+                        n_stocks=n_stocks, capital=trade_log_capital,
+                    )
+                elif st.session_state.get("show_kotak_dialog"):
+                    # External rerun (index/universe change, page reload,
+                    # other widgets) with no dialog rerun token: do NOT
+                    # resurrect the popup -- clear the stale flag. (Closing
+                    # via X also clears it via _clear_kotak_dialog_flag.)
+                    st.session_state["show_kotak_dialog"] = False
                 if is_non_india:
                     st.caption("Broker execution is India-only (Kotak Neo adapter); US/Canada universes use the Manual page/CSV lists.")
                 if st.session_state.get("broker_exec_results"):
                     with st.expander("Last Kotak execution results"):
                         st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
-                if st.session_state.get("show_kotak_dialog"):
-                    _kotak_orders_dialog(
-                        target=last_holdings, asof_date=actual_last,
-                        n_stocks=n_stocks, capital=trade_log_capital,
-                    )
         else:
             st.caption("No rebalance has occurred yet with these parameters.")
 
@@ -1532,7 +1576,8 @@ else:
         st.write(f"**Stocks loaded:** {monthly_prices.shape[1]}")
         # End date is the actual last trading day in the daily data, not the
         # final resample label (which can be a weekend/holiday month-end).
-        st.write(f"**Date range:** {monthly_prices.index.min().date()} to {trade_trading_dates.max().date()} (last trading day)")
+        _last_td = trade_trading_dates.max()
+        st.write(f"**Date range:** {monthly_prices.index.min().date()} to {_last_td.date()} ({_last_td.day_name()}; last trading day in data)")
         if membership is not None:
             avg_eligible = membership.sum(axis=1).replace(0, np.nan).mean()
             st.write(f"**Avg. eligible stocks/{period_word} (point-in-time):** {avg_eligible:.0f}")

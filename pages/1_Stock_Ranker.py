@@ -123,8 +123,8 @@ with st.sidebar:
 
     if is_weekly:
         lookback_months = st.slider(
-            "Trailing return lookback (weeks)", min_value=4, max_value=104, value=52, step=1,
-            help="52 weeks is roughly a 12-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
+            "Trailing return lookback (weeks)", min_value=4, max_value=104, value=48, step=1,
+            help="48 weeks is roughly an 11-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
@@ -196,9 +196,11 @@ with st.sidebar:
     debt_ratio_series = None
     if universe_label == "Canada 500":
         use_debt_filter = st.checkbox(
-            "Debt-ratio filter (Canada 500)", value=True,
+            "Debt-ratio filter (Canada 500)", value=False,
+            key=f"debt_filter_{'weekly' if is_weekly else 'monthly'}",
             help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
-                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page."
+                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page. "
+                 "Off by default in both Monthly and Weekly modes -- turn on to apply."
         )
         if use_debt_filter:
             debt_metric = st.selectbox(

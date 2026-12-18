@@ -203,9 +203,10 @@ with st.sidebar:
     debt_ratio_series = None
     if universe_label == "Canada 500":
         use_debt_filter = st.checkbox(
-            "Debt-ratio filter (Canada 500)", value=True,
+            "Debt-ratio filter (Canada 500)", value=False,
             help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
-                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page."
+                 "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page. "
+                 "Off by default -- turn on to apply."
         )
         if use_debt_filter:
             debt_metric = st.selectbox(
