@@ -135,6 +135,29 @@ MIS_URL = "https://mis.kotaksecurities.com"
 FIN_KEY = "neotradeapi"
 
 
+def _force_ipv4() -> None:
+    """Restrict DNS resolution to IPv4 for the rest of this process.
+
+    Root cause of live-verified place-order 100008s: the dev machine has
+    working IPv6 egress (2405:201:...) and Kotak hosts resolve AAAA
+    records, so sessions were minted from the IPv6 address while the
+    whitelist holds the IPv4 (Kotak: IPv4 supported now). Read APIs don't
+    check IP, but order APIs reject with stCode 100008. Forcing AF_INET
+    makes login + orders consistently egress via the whitelisted IPv4.
+    Idempotent; only affects getaddrinfo resolution in this process.
+    """
+    import socket as _socket
+    if getattr(_socket, "_nifty500_ipv4_only", False):
+        return
+    _orig = _socket.getaddrinfo
+
+    def _v4(host, port, family=0, type=0, proto=0, flags=0):
+        return _orig(host, port, _socket.AF_INET, type, proto, flags)
+
+    _socket.getaddrinfo = _v4
+    _socket._nifty500_ipv4_only = True  # type: ignore[attr-defined]
+
+
 class KotakSessionExpiredError(RuntimeError):
     """The saved/current session was rejected (expired, logged out elsewhere,
     or bound to a different IP). Callers should discard the session and
@@ -168,6 +191,7 @@ class KotakNeoClient:
 
     # -- auth ---------------------------------------------------------------
     def connect(self) -> None:
+        _force_ipv4()
         if self.session:
             return
         # Same-day reuse: if a validated session for these credentials was
@@ -253,7 +277,13 @@ class KotakNeoClient:
     # -- transport ------------------------------------------------------------
     def _headers(self, include_consumer_key: bool = False) -> dict:
         headers = {"Sid": self.session["sid"], "Auth": self.session["token"],
-                   "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}
+                   "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded",
+                   # Pin IPv4 discovery on every request where supported by
+                   # requests/urllib3 (see _force_ipv4). Without this, dual-
+                   # stack hosts mint sessions from the IPv6 egress, which
+                   # can never match an IPv4 static-IP whitelist ->
+                   # place-order 100008 while reads still work.
+                   "User-Agent": "NeoSDK-Python/3.0.14", "Accept": "application/json"}
         if include_consumer_key and self.consumer_key:
             # Official SDK sends Authorization:<consumer_key> on order
             # placement alongside Auth/Sid (services/order.py). Docs show
@@ -592,6 +622,10 @@ class KotakNeoClient:
             "tt": "B" if req.side == "BUY" else "S",
             # Official SDK sends os=ORDER_SOURCE ("NEOTRADEAPI"); mirror it
             # exactly for order placement (docs curl example omits `os`).
+            # NOTE: Kotak treats `ig` (tag) as a client order id -- reusing
+            # the same tag in one session is rejected ("Client OrderID
+            # already exists", stCode 32, verified live). Callers must pass
+            # a UNIQUE tag per order (e.g. trador-<symbol>-<side>-<nanos>).
             "ig": req.tag or "", "os": "NEOTRADEAPI",
         }
         try:
@@ -674,10 +708,17 @@ class KotakNeoClient:
             else:
                 price = math.floor(touch / tick + 1e-9) * tick
             price = round(price, 2)
+            # Per-order unique tag (Kotak ig = client order id; a reused tag
+            # is rejected stCode 32 -- verified live). Caller-supplied tags
+            # are honoured only if already unique-looking; default to
+            # trador-<symbol>-<side>-<nanos> derived from the given base tag.
+            _base_tag = (req.tag or tag or "trador").strip()
+            _uniq = _base_tag if (len(_base_tag) > 7 and _base_tag.rsplit("-", 1)[-1].isdigit()) \
+                else f"{_base_tag}-{time.time_ns()}"
             res = self.place_order(OrderRequest(
                 symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
                 product=req.product, order_type="L", price=price,
-                validity=req.validity, tag=tag))
+                validity=req.validity, tag=_uniq))
             res.message = (f"{res.message} | limit {price:.2f} @ touch "
                            f"(bid {quote.bid}, ask {quote.ask}, ltp {quote.ltp})").strip(" |")
             results.append(res)

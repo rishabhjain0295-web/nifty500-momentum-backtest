@@ -364,11 +364,16 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     )
     _btn_label = "🚀 Place limit orders at touch" if order_type_choice.startswith("Limit") else "🚀 Place market orders"
     if st.button(_btn_label, disabled=not confirm, width="stretch", type="primary"):
-        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador")
+        import time as _time
+        # Kotak treats ig/tag as a client order id: reusing "trador" within
+        # a session is rejected (stCode 32, verified live) -- unique per order.
+        def _uniq_tag(r):
+            return f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}"
+        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag=_uniq_tag(r))
                  for r in orders.itertuples()]
         if order_type_choice.startswith("Limit"):
             _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
-            _exec = client.place_limit_orders_at_touch(_reqs, reference_prices=_ref, tag="trador")
+            _exec = client.place_limit_orders_at_touch(_reqs, reference_prices=_ref)
         else:
             _exec = [client.place_market_order(q) for q in _reqs]
         results = []

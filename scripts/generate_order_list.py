@@ -142,7 +142,11 @@ def main() -> None:
         if args.execute:
             if args.broker == "manual":
                 raise SystemExit("--execute requires a live broker (manual never sends orders)")
-            _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag="trador")
+            import time as _time
+            # Kotak ig/tag is a client order id: must be unique per order
+            # within a session (reuse -> stCode 32, verified live).
+            _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty),
+                                  tag=f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}")
                      for r in orders.itertuples()]
             if getattr(args, "limit_touch", False):
                 _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
