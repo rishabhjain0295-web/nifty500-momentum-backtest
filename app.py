@@ -582,14 +582,27 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
         if st.session_state.get("ws_auth_error"):
             st.error(st.session_state.pop("ws_auth_error"))
             st.caption("Your entered details have been restored below — fix what's needed and Connect again (re-auth).")
+        # A stale 6-digit code saved in the seed field (entered before the
+        # dedicated code field existed) is not a seed -- don't prefill it.
+        _seed_prefill = _prefill_ws("WS_TOTP_SEED")
+        if _seed_prefill.isdigit() and len(_seed_prefill) == 6:
+            _seed_prefill = ""
         with st.form("ws_connect_form"):
             email = st.text_input("Wealthsimple email", value=_prefill_ws("WS_EMAIL"))
             password = st.text_input("Password", value=_prefill_ws("WS_PASSWORD"), type="password")
             totp_seed = st.text_input(
-                "TOTP secret seed (if 2FA enabled)", value=_prefill_ws("WS_TOTP_SEED"), type="password",
-                help="The Authenticator SETUP key (not the rotating 6-digit code). Leave blank if your "
-                     "account uses email/app approval instead -- you may need to approve the sign-in "
-                     "prompt in the Wealthsimple app when connecting.")
+                "TOTP secret seed (if 2FA enabled)", value=_seed_prefill, type="password",
+                help="The Authenticator SETUP key (not the rotating 6-digit code). Leave blank if you "
+                     "don't have the seed -- use the 6-digit code field below instead, or approve "
+                     "the sign-in prompt in the Wealthsimple app when connecting.")
+            otp_code = st.text_input(
+                "2FA code now (6-digit, no seed saved)", value="", type="password",
+                help="Only needed when you don't have the TOTP secret seed: open your Authenticator "
+                     "app, paste the CURRENT 6-digit code, and Connect immediately (it expires in "
+                     "~30s). Used for this login only and never saved -- the refresh token then "
+                     "keeps you signed in like Kotak. For hands-free future logins, reset the "
+                     "authenticator in Wealthsimple Settings > Security to reveal a new secret "
+                     "seed and enter it above instead.")
             _r1, _r2 = st.columns(2)
             with _r1:
                 _ws_client_id = st.text_input(
@@ -614,7 +627,8 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
                     "wealthsimple", email=email.strip(), password=password,
                     totp_seed=totp_seed.strip(),
                     client_id=_entered["WS_CLIENT_ID"],
-                    account_id=_entered["WS_ACCOUNT_ID"] or None)
+                    account_id=_entered["WS_ACCOUNT_ID"] or None,
+                    otp_code=otp_code.strip() or None)
                 client.connect()
                 client.get_accounts()
                 client._resolve_account_id()

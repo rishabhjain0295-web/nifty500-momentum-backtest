@@ -28,6 +28,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--probe-transport", action="store_true",
                     help="only test the unauthenticated client_credentials grant (Cloudflare/transport check)")
+    ap.add_argument("--otp-code", default=None,
+                    help="current 6-digit TOTP code (only needed for a fresh password login "
+                         "when no seed/session is saved; expires in ~30s, never persisted)")
     args = ap.parse_args()
 
     if args.probe_transport:
@@ -55,7 +58,7 @@ def main() -> int:
         print("then re-run this script. (Or set WS_EMAIL/WS_PASSWORD/WS_TOTP_SEED env vars.)")
         return 2
 
-    client = WealthsimpleClient()
+    client = WealthsimpleClient(otp_code=args.otp_code)
     try:
         client.connect()
         print("connect: OK (session established/refreshed)")

@@ -167,10 +167,13 @@ class WealthsimpleClient:
     name = "wealthsimple"
 
     def __init__(self, email=None, password=None, totp_seed=None, client_id=None,
-                 account_id=None, session: dict | None = None):
+                 account_id=None, session: dict | None = None, otp_code=None):
         """Credentials: explicit args > WS_* env vars > persisted creds file.
         session: pre-authenticated {access_token, refresh_token, expires_at}
-        (skips login; mainly for tests)."""
+        (skips login; mainly for tests).
+        otp_code: a CURRENT 6-digit TOTP code (for accounts where the user
+        has no saved seed) -- used verbatim for one password-grant attempt
+        and never persisted; takes precedence over seed generation."""
         _disk = {}
         try:
             _disk = load_creds_cache()
@@ -182,6 +185,7 @@ class WealthsimpleClient:
         self.client_id = (client_id or os.environ.get("WS_CLIENT_ID")
                           or _disk.get("WS_CLIENT_ID") or DEFAULT_CLIENT_ID)
         self.account_id = account_id or os.environ.get("WS_ACCOUNT_ID") or _disk.get("WS_ACCOUNT_ID")
+        self.otp_code = (str(otp_code).strip() if otp_code else None) or (os.environ.get("WS_OTP_CODE") or None)
         self.session: dict | None = session
         self._accounts_cache: list[dict] | None = None
         self._security_cache: dict[str, dict] = {}
@@ -285,8 +289,18 @@ class WealthsimpleClient:
         headers: dict = {"x-wealthsimple-client": "@wealthsimple/wealthsimple"}
         if client_token:
             headers["Authorization"] = f"Bearer {client_token}"
+        # A bare 6-digit value sitting in the seed field (user pasted the
+        # current code there before the dedicated code field existed) is
+        # treated as a one-time code, not a base32 seed.
+        _raw_seed = str(self.totp_seed or "").strip()
+        if not self.otp_code and _raw_seed.isdigit() and len(_raw_seed) == 6:
+            self.otp_code = _raw_seed
         seed = _normalise_totp_seed(self.totp_seed)
-        if seed:
+        if self.otp_code:
+            # User supplied the current 6-digit code (no seed on hand): send
+            # it verbatim for this attempt only (never persisted).
+            headers["x-wealthsimple-otp"] = self.otp_code
+        elif seed:
             try:
                 import pyotp
                 headers["x-wealthsimple-otp"] = pyotp.TOTP(seed).now()
