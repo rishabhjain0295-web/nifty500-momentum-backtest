@@ -441,12 +441,13 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         # profit on trador holdings sold credit in broker margin), then buys.
         # Buys are NOT sent if sells don't fully fill (see adapter).
         with st.spinner("Placing sells first; buys follow only after sell fills confirm..."):
+            _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
             if order_type_choice.startswith("Limit"):
-                _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
                 _exec = client.place_rebalance_orders(
                     _reqs, use_limit_touch=True, reference_prices=_ref)
             else:
-                _exec = client.place_rebalance_orders(_reqs, use_limit_touch=False)
+                _exec = client.place_rebalance_orders(
+                    _reqs, use_limit_touch=False, reference_prices=_ref)
         results = []
         for res in _exec:
             r = res.request

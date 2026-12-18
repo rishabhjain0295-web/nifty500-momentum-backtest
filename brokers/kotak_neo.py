@@ -653,6 +653,7 @@ class KotakNeoClient:
         reference_prices: dict[str, float] | None = None,
         max_stale_pct: float = 0.5,
         tag: str = "trador",
+        cost_budget_state: dict | None = None,
     ) -> list[OrderResult]:
         """Sequential limit-at-touch placement for ONE batch (low-level).
 
@@ -714,6 +715,19 @@ class KotakNeoClient:
             else:
                 price = math.floor(touch / tick + 1e-9) * tick
             price = round(price, 2)
+            # Sale-proceeds budget (buys only, set by place_rebalance_orders):
+            # a buy whose touch cost exceeds the remaining realised sell
+            # proceeds is NOT sent -- smaller later buys may still fit.
+            _buy_cost = price * int(req.qty) if req.side == "BUY" else 0.0
+            if cost_budget_state is not None and req.side == "BUY":
+                _remaining = float(cost_budget_state.get("remaining", 0.0))
+                if _buy_cost > _remaining + 1e-9:
+                    results.append(OrderResult(
+                        req, False, None,
+                        f"skipped: buy cost Rs {_buy_cost:,.2f} exceeds remaining trador "
+                        f"sale proceeds Rs {_remaining:,.2f} (realised incl. any loss on "
+                        f"holdings sold) -- NOT sent"))
+                    continue
             # Per-order unique tag (Kotak ig = client order id; a reused tag
             # is rejected stCode 32 -- verified live). Caller-supplied tags
             # are honoured only if already unique-looking; default to
@@ -727,6 +741,12 @@ class KotakNeoClient:
                 validity=req.validity, tag=_uniq))
             res.message = (f"{res.message} | limit {price:.2f} @ touch "
                            f"(bid {quote.bid}, ask {quote.ask}, ltp {quote.ltp})").strip(" |")
+            if cost_budget_state is not None and req.side == "BUY" and res.ok:
+                cost_budget_state["remaining"] = max(
+                    0.0, float(cost_budget_state.get("remaining", 0.0)) - _buy_cost)
+                cost_budget_state["spent"] = float(cost_budget_state.get("spent", 0.0)) + _buy_cost
+                res.message += (f" | sale-proceeds budget left "
+                                f"Rs {cost_budget_state['remaining']:,.2f}")
             results.append(res)
             if "[reauth-required]" in res.message:
                 stopped = True
@@ -838,11 +858,15 @@ class KotakNeoClient:
         acknowledged sell is fully filled or terminal. BUYs are sent ONLY
         after all sells have fully filled, so realised sell proceeds --
         the actual fill value of the previous trador holdings sold,
-        including any profit over avg cost -- are credited in the broker
-        margin before the buys are sized/checked against cash. If sells
-        do not fully fill within the timeout (or a sell was not
-        acknowledged), buys are NOT sent and are reported as skipped:
-        never assume proceeds that have not actually filled.
+        including any profit over avg cost, or reduced by any loss --
+        are credited in the broker margin before the buys are checked.
+        Buys are then gated to those proceeds: each buy's cost at its
+        fresh touch price (estimated from a fresh quote for market
+        style) must fit within the remaining proceeds budget, otherwise
+        that buy is skipped (not sent) and smaller later buys may still
+        fit. If sells do not fully fill within the timeout (or a sell
+        was not acknowledged), buys are NOT sent and are reported as
+        skipped: never assume proceeds that have not actually filled.
 
         Every order is still attempted exactly once (polling is read-only;
         no order retries). Results are returned sells-first, then buys.
@@ -850,10 +874,12 @@ class KotakNeoClient:
         sells = [r for r in requests if r.side == "SELL"]
         buys = [r for r in requests if r.side != "SELL"]
 
-        def _place_batch(batch: list[OrderRequest]) -> list[OrderResult]:
+        def _place_batch(batch: list[OrderRequest],
+                         budget_state: dict | None = None) -> list[OrderResult]:
             if use_limit_touch:
                 return self._place_limit_at_touch_batch(
-                    batch, reference_prices, max_stale_pct=max_stale_pct, tag=tag)
+                    batch, reference_prices, max_stale_pct=max_stale_pct, tag=tag,
+                    cost_budget_state=budget_state)
             out: list[OrderResult] = []
             stopped = False
             for req in batch:
@@ -862,7 +888,38 @@ class KotakNeoClient:
                         req, False, None,
                         "skipped: batch stopped (session expiry on an earlier order)"))
                     continue
+                # Market buys cannot be priced pre-trade exactly, so gate on
+                # a fresh-quote ask estimate against the proceeds budget.
+                _est_cost: float | None = None
+                if budget_state is not None and req.side == "BUY":
+                    _est = None
+                    try:
+                        _q = self.get_quote_detail(req.symbol)
+                        _est = _q.ask if _q else None
+                    except KotakSessionExpiredError as e:
+                        out.append(OrderResult(req, False, None, f"{e} [reauth-required]"))
+                        stopped = True
+                        continue
+                    except Exception:
+                        _est = None
+                    if not _est:
+                        _est = (reference_prices or {}).get(req.symbol)
+                    if _est:
+                        _est_cost = float(_est) * int(req.qty)
+                        _remaining = float(budget_state.get("remaining", 0.0))
+                        if _est_cost > _remaining + 1e-9:
+                            out.append(OrderResult(
+                                req, False, None,
+                                f"skipped: est. buy cost Rs {_est_cost:,.2f} exceeds remaining "
+                                f"trador sale proceeds Rs {_remaining:,.2f} -- NOT sent"))
+                            continue
                 res = self.place_market_order(req)
+                if budget_state is not None and req.side == "BUY" and res.ok and _est_cost:
+                    budget_state["remaining"] = max(
+                        0.0, float(budget_state.get("remaining", 0.0)) - _est_cost)
+                    budget_state["spent"] = float(budget_state.get("spent", 0.0)) + _est_cost
+                    res.message = (f"{res.message} | sale-proceeds budget left "
+                                   f"Rs {budget_state['remaining']:,.2f} (est.)").strip(" |")
                 out.append(res)
                 if "[reauth-required]" in (res.message or ""):
                     stopped = True
@@ -891,8 +948,26 @@ class KotakNeoClient:
                     req, False, None,
                     f"skipped: buys NOT sent -- sells not fully filled "
                     f"({_filled_n}/{len(sells)} sells filled); realised sell proceeds "
-                    f"(incl. profit on trador holdings sold) must credit first. "
+                    f"(incl. profit/loss on trador holdings sold) must credit first. "
                     f"Reconcile the order book, then re-run the preview."))
             return results
-        results.extend(_place_batch(buys))
+        # Realised proceeds from the filled sells (actual avg fill prices;
+        # fall back to the sell limit price / preview reference). Buys must
+        # stay within this -- a loss-making exit shrinks it, a profit grows it.
+        _budget_state: dict | None = None
+        if sells:
+            _proceeds = 0.0
+            for res in sell_results:
+                _st = fill_status.get(str(res.order_id or ""), {})
+                _avg = (_st.get("avg_price") or res.request.price
+                        or (reference_prices or {}).get(res.request.symbol))
+                if _avg and _st.get("filled_qty"):
+                    _proceeds += int(_st["filled_qty"]) * float(_avg)
+            if _proceeds > 0:
+                _budget_state = {"remaining": float(_proceeds), "spent": 0.0,
+                                 "proceeds": float(_proceeds)}
+                for res in sell_results:
+                    res.message = (f"{res.message} | realised sale proceeds "
+                                   f"Rs {_proceeds:,.2f} fund the buys").strip(" |")
+        results.extend(_place_batch(buys, budget_state=_budget_state))
         return results
