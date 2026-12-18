@@ -8,14 +8,18 @@ quotes when live, else latest raw closes from the app's data; diff ->
 order list (order_list_engine). Modes:
   --broker manual   (default): holdings from --holdings CSV (or flat),
                     prices from local closes, never places anything.
-  --broker kotak_neo: live read (holdings/limits) from Kotak Neo using
+  --broker kotak_neo: live read (holdings) from Kotak Neo using
                     NEO_* env credentials; still preview-only unless
                     --execute is passed (guarded, see plan).
 
 Examples:
-  python scripts/generate_order_list.py --universe "Nifty 500" --capital 1000000
-  python scripts/generate_order_list.py --broker kotak_neo --universe "Nifty 500" --capital 1000000  # preview vs live holdings
+  python scripts/generate_order_list.py --universe "Nifty 500"  # sized on holdings value (default)
+  python scripts/generate_order_list.py --broker kotak_neo --universe "Nifty 500"  # preview vs live holdings
   python scripts/generate_order_list.py --broker kotak_neo --execute ...  # static-IP host only!
+
+Sizing is holdings-based by default (--capital is an optional override
+only): orders are sized from the current holdings value, excluding
+do-not-trade names. Demat cash/limits are never used.
 """
 from __future__ import annotations
 
@@ -68,7 +72,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--broker", default="manual", help="manual | kotak_neo (see brokers/)")
     ap.add_argument("--universe", default="Nifty 500")
-    ap.add_argument("--capital", type=float, default=1_000_000.0)
+    ap.add_argument("--capital", type=float, default=None,
+                    help="sizing-capital override; default (unset) = total value of current "
+                         "tradeable holdings at preview prices (cash is never used)")
     ap.add_argument("--n-stocks", type=int, default=10)
     ap.add_argument("--lookback", type=int, default=10)
     ap.add_argument("--skip", type=int, default=1)
@@ -127,13 +133,15 @@ def main() -> None:
                 p = h.close_price if h is not None else None
             if p:
                 prices[s] = float(p)
-        try:
-            limits = broker.get_limits()
-        except Exception as e:
-            print(f"Warning: could not fetch limits ({e}) -- continuing without cash display.")
-            limits = None
+        # Sizing base = holdings value only (excl. do-not-trade); demat
+        # cash/limits are never consulted. --capital, if given, overrides.
+        _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+        _sizing_capital = float(args.capital) if args.capital is not None else float(_holdings_value)
+        if _sizing_capital <= 0:
+            print("Warning: no priced holdings to size buys from -- cash is not used; "
+                  "only exit sells (if any) will be generated.")
         orders, unpriced_targets = build_order_list(
-            target, current, prices, args.capital, return_unpriced=True,
+            target, current, prices, _sizing_capital, return_unpriced=True,
             excluded_symbols=_excluded)  # type: ignore[arg-type]
         _unpriced_exits = sorted(s for s in current
                                  if s not in target and s not in prices)
@@ -148,9 +156,9 @@ def main() -> None:
         buys = orders[orders["side"] == "BUY"]["est_value"].sum() if len(orders) else 0.0
         sells = orders[orders["side"] == "SELL"]["est_value"].sum() if len(orders) else 0.0
         print(f"Broker {broker.name} | Universe {args.universe}: target (as of {asof.date()}, {len(target)} names) {target}")
-        print(f"Current: {len(current)} positions | limits cash: {limits.available_cash if limits else None}")
-        print(f"Capital {args.capital:,.0f}: {len(orders)} orders -> buys {buys:,.0f}, sells {sells:,.0f}, "
-              f"net cash needed {buys - sells:,.0f} -> {out}")
+        print(f"Current: {len(current)} positions | trador holdings value (capital base, excl. do-not-trade): {_holdings_value:,.0f}")
+        print(f"Sizing capital {_sizing_capital:,.0f} (holdings-based; cash ignored): {len(orders)} orders "
+              f"-> buys {buys:,.0f}, sells {sells:,.0f}, net {buys - sells:,.0f} -> {out}")
         if len(orders):
             print(orders.to_string(index=False))
         if args.execute:

@@ -261,10 +261,12 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     # "Generate" step: the diff vs LIVE holdings is built the moment the
     # dialog opens (and right after a fresh Connect). It rebuilds only when
     # the cached preview is missing/stale for the current
-    # (target, as-of, capital, universe) key; the Place orders button and
+    # (target, as-of, universe) key; the Place orders button and
     # do-not-trade tag changes invalidate the cache, so reopening or
     # retagging always re-diffs against live holdings.
-    _preview_key = (tuple(target), str(asof_date), float(capital), universe_label)
+    # Sizing uses HOLDINGS VALUE ONLY (see below) -- demat cash/limits and
+    # the trade-log `capital` argument are deliberately NOT used here.
+    _preview_key = (tuple(target), str(asof_date), universe_label)
     _cached_preview = st.session_state.get("kotak_preview")
     if _cached_preview is None or _cached_preview.get("key") != _preview_key:
         with st.spinner("Building preview vs your live Kotak holdings..."):
@@ -290,8 +292,16 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                         p = h.close_price if h is not None else None
                     if p:
                         prices[s] = float(p)
+                # Sizing capital = value of current TRADEABLE holdings only
+                # (do-not-trade names excluded), at preview prices. Cash /
+                # limits balances are never consulted: sells fund buys
+                # within the holdings themselves.
+                _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+                if _holdings_value <= 0:
+                    st.warning("No priced holdings to size buys from — this preview sizes orders "
+                               "from holdings value only and does not use available cash.")
                 _built_orders, _unpriced_targets = build_order_list(
-                    target, current, prices, float(capital), return_unpriced=True,
+                    target, current, prices, float(_holdings_value), return_unpriced=True,
                     excluded_symbols=_excluded)
                 if _unpriced_targets:
                     st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
@@ -299,19 +309,9 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
                 if _unpriced_exits:
                     st.warning(f"Held symbols with no reference price will be fully sold at market "
                                f"(est. value unknown): {_unpriced_exits}")
-                # Limits/cash display is best-effort: a limits failure (other
-                # than an expired session, handled below) must not abort an
-                # otherwise-ready preview.
-                try:
-                    limits = client.get_limits()
-                except KotakSessionExpiredError:
-                    raise
-                except Exception as _lim_e:
-                    st.warning(f"Could not fetch available cash/limits ({_lim_e}) — preview continues without it.")
-                    limits = None
                 st.session_state["kotak_preview"] = {
                     "orders": _built_orders, "target": target, "asof": asof_date,
-                    "cash": limits.available_cash if limits is not None else None,
+                    "holdings_value": float(_holdings_value),
                     "excluded": sorted(_excluded),
                     "excluded_holdings": _holdings,
                     "key": _preview_key,
@@ -368,24 +368,20 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
     sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
     _net = buy_v - sell_v
-    _cash = preview.get("cash")
+    # Holdings-only view: no demat cash/limits anywhere in this preview.
+    _holdings_value = float(preview.get("holdings_value") or 0.0)
     _summary = pd.DataFrame([
-        {"Item": "Available cash (limits)", f"Amount ({_ccy})": f"{_cash:,.0f}" if _cash is not None else "—"},
+        {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy})": f"{_holdings_value:,.0f}"},
         {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy})": f"{sell_v:,.0f}"},
         {"Item": "Buy orders (est. cost)", f"Amount ({_ccy})": f"{buy_v:,.0f}"},
-        {"Item": "Net cash needed (buys − sells)", f"Amount ({_ccy})": f"{_net:,.0f}"},
-        {"Item": "Est. cash after execution", f"Amount ({_ccy})":
-            f"{_cash - _net:,.0f}" if _cash is not None else "— (limits unavailable)"},
+        {"Item": "Net (buys − sells)", f"Amount ({_ccy})": f"{_net:,.0f}"},
+        {"Item": "Est. holdings value after execution", f"Amount ({_ccy})": f"{_holdings_value + _net:,.0f}"},
     ])
-    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on Rs {float(capital):,.0f} capital")
+    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on trador holdings value {_ccy} {_holdings_value:,.0f} (cash ignored)")
     st.dataframe(_summary, hide_index=True, width="stretch")
-    _shortfall = (_cash is not None and _net > _cash)
-    if _shortfall:
-        st.warning(f"Est. buys exceed available cash + sell proceeds by {_ccy} {_net - _cash:,.0f} — "
-                   "some buy orders may be rejected for insufficient funds. Consider lowering the "
-                   "trade-log capital above, or fund the account first.")
-    elif _cash is not None:
-        st.caption(f"Est. cash after execution: {_ccy} {_cash - _net:,.0f}.")
+    if _net > 0:
+        st.caption(f"Buys exceed sell proceeds by {_ccy} {_net:,.0f} vs the holdings base "
+                   "(e.g. unpriced exits sold at market, or price moves) — this preview does not use cash to cover it.")
     if len(orders):
         st.divider()
         st.markdown("**Orders (sells first, then buys)**")
