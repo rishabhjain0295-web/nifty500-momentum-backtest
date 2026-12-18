@@ -153,6 +153,56 @@ def ensure_ca_hourly_data(archive_url: str | None = None) -> bool:
     return CA_HOURLY_DIR.exists() and any(CA_HOURLY_DIR.glob("*.csv"))
 
 
+def refresh_data_from_archive(target_dir: Path, archive_url: str | None = None,
+                              env_var: str = "", fallback_url: str = "") -> None:
+    """Force-refresh target_dir from its GitHub Release zip asset -- the
+    manual counterpart to _ensure_data_from_archive's bootstrap-once-only
+    behaviour. Downloads the zip, extracts to a temp dir, validates it
+    contains CSVs, THEN replaces target_dir's *.csv/*.parquet (failed
+    downloads leave local data untouched). Raises on network/zip errors so
+    UI callers can surface them. Parquet caches are deleted along with the
+    CSVs so loaders rebuild them from the fresh files."""
+    import os
+    import shutil
+    import tempfile
+    import zipfile
+    from io import BytesIO
+
+    import requests
+
+    url = archive_url or (os.environ.get(env_var) if env_var else None) or fallback_url
+    if not url:
+        raise RuntimeError("no archive URL configured for this data directory")
+    resp = requests.get(url, timeout=300)
+    resp.raise_for_status()
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target_dir.parent) as _tmp:
+        _tmpdir = Path(_tmp)
+        with zipfile.ZipFile(BytesIO(resp.content)) as zf:
+            zf.extractall(_tmpdir)
+        _files = [p for p in _tmpdir.rglob("*") if p.is_file()]
+        if not any(p.suffix == ".csv" for p in _files):
+            raise RuntimeError(f"Archive at {url} contained no CSV price files -- local data untouched.")
+        for _old in list(target_dir.glob("*.csv")) + list(target_dir.glob("*.parquet")):
+            _old.unlink(missing_ok=True)
+        for _src in _files:
+            _dest = target_dir / _src.relative_to(_tmpdir)
+            _dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(_src, _dest)
+
+
+def refresh_stock_data_for_universe(name: str) -> None:
+    """Refresh the daily price directory for `name`'s market from its
+    data-v1 Release zip (IN/US/CA). Raises on failure (UI catches)."""
+    if is_us_universe(name):
+        refresh_data_from_archive(US_STOCKS_DIR, None, "US_DATA_ARCHIVE_URL", US_DATA_ARCHIVE_URL)
+    elif is_ca_universe(name):
+        refresh_data_from_archive(CA_STOCKS_DIR, None, "CA_DATA_ARCHIVE_URL", CA_DATA_ARCHIVE_URL)
+    else:
+        refresh_data_from_archive(STOCKS_DIR, None, "DATA_ARCHIVE_URL", DATA_ARCHIVE_URL)
+
+
 def hourly_dir_for_universe(name: str) -> Path:
     """Hourly-bars directory for a universe's market (IN/US/CA)."""
     if is_us_universe(name):

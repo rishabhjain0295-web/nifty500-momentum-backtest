@@ -50,6 +50,7 @@ from backtest_engine import (
     is_non_india_universe,
     is_us_universe,
     perf_stats,
+    refresh_stock_data_for_universe,
     run_backtest,
     stocks_dir_for_universe,
     yearly_table,
@@ -1578,6 +1579,26 @@ else:
         # final resample label (which can be a weekend/holiday month-end).
         _last_td = trade_trading_dates.max()
         st.write(f"**Date range:** {monthly_prices.index.min().date()} to {_last_td.date()} ({_last_td.day_name()}; last trading day in data)")
+        # Manual data refresh: bootstrap only runs when a dir is EMPTY, so
+        # stale local prices would otherwise persist forever (e.g. Canada
+        # stuck at 2026-12-09). This pulls the latest data-v1 Release zip
+        # for the CURRENT universe's market, replaces the files, clears
+        # caches, and reloads. (Index/universe small files ship via git
+        # deploy; the weekly Actions job produces the zips.)
+        if st.button("🔄 Refresh price data to latest", width="stretch",
+                     help="Download the latest data-v1 Release zip for this universe's market "
+                          "and replace the local price files, then reload. Takes ~30s-2min "
+                          "on a slow connection; the page re-renders with fresh dates when done."):
+            with st.spinner(f"Downloading latest {stocks_dir.name} prices from the data-v1 Release..."):
+                try:
+                    refresh_stock_data_for_universe(universe_label)
+                except Exception as _refresh_e:
+                    st.error(f"Data refresh failed ({_refresh_e}) -- existing local data was kept. "
+                             "Check network/GitHub, or run the weekly workflow from GitHub Actions, then retry.")
+                else:
+                    st.cache_data.clear()
+                    st.success("Prices refreshed to the latest Release data -- reloading...")
+                    st.rerun()
         if membership is not None:
             avg_eligible = membership.sum(axis=1).replace(0, np.nan).mean()
             st.write(f"**Avg. eligible stocks/{period_word} (point-in-time):** {avg_eligible:.0f}")
