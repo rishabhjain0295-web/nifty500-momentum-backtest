@@ -629,7 +629,9 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
                     client_id=_entered["WS_CLIENT_ID"],
                     account_id=_entered["WS_ACCOUNT_ID"] or None,
                     otp_code=otp_code.strip() or None)
-                client.connect()
+                with st.spinner("Logging in to Wealthsimple — if prompted, approve the sign-in "
+                                "in the Wealthsimple mobile app (may take up to ~2 min)..."):
+                    client.connect()
                 client.get_accounts()
                 client._resolve_account_id()
                 st.session_state["ws_client"] = client

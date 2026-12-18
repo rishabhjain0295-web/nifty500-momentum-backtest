@@ -239,9 +239,10 @@ class WealthsimpleClient:
         except Exception:
             return {}
 
-    def _token_post(self, payload: dict, extra_headers: dict | None = None):
+    def _token_post(self, payload: dict, extra_headers: dict | None = None,
+                    profile: str = "trade"):
         headers = {"Accept": "application/json", "Content-Type": "application/json",
-                   "User-Agent": _USER_AGENT, "x-ws-profile": "trade",
+                   "User-Agent": _USER_AGENT, "x-ws-profile": profile,
                    "x-ws-api-version": "12"}
         if extra_headers:
             headers.update(extra_headers)
@@ -296,35 +297,79 @@ class WealthsimpleClient:
         if not self.otp_code and _raw_seed.isdigit() and len(_raw_seed) == 6:
             self.otp_code = _raw_seed
         seed = _normalise_totp_seed(self.totp_seed)
+        _otp_value: str | None = None
         if self.otp_code:
             # User supplied the current 6-digit code (no seed on hand): send
-            # it verbatim for this attempt only (never persisted).
-            headers["x-wealthsimple-otp"] = self.otp_code
+            # it for this attempt only (never persisted).
+            _otp_value = self.otp_code
         elif seed:
             try:
                 import pyotp
-                headers["x-wealthsimple-otp"] = pyotp.TOTP(seed).now()
+                _otp_value = pyotp.TOTP(seed).now()
             except Exception as e:
                 raise RuntimeError(f"TOTP seed unusable ({e}) -- check the secret seed (not the 6-digit code).")
-        resp = self._token_post({
+        if _otp_value:
+            headers["x-wealthsimple-otp"] = f"{_otp_value};remember=true"
+        # Handshake mirrors the maintained community clients: profile
+        # "undefined" + explicit otp_claim null on the password grant.
+        payload = {
             "grant_type": "password", "username": str(self.email).strip(),
             "password": self.password, "skip_provision": True, "scope": SCOPE,
-            "client_id": client_id,
-        }, extra_headers=headers)
+            "client_id": client_id, "otp_claim": None,
+        }
+        resp = self._token_post(payload, extra_headers=headers, profile="undefined")
         try:
             body = resp.json()
         except Exception:
             body = {}
+        # Email/push-approval accounts: Wealthsimple pushes a login approval
+        # to the mobile app; poll the challenge until approved, then retry
+        # the grant carrying the challenge id (and no OTP header).
+        if (body.get("error") == "login_challenge_required"
+                and body.get("purpose") == "login_approval"
+                and body.get("login_challenge_id")):
+            _challenge_id = str(body["login_challenge_id"])
+            _deadline = time.monotonic() + 180
+            while True:
+                try:
+                    _ch_resp = self._http().get(
+                        "https://api.production.wealthsimple.com/v1/login_challenge",
+                        headers={"Authorization": f"Bearer {client_token}",
+                                 "x-wealthsimple-login-challenge-id": _challenge_id,
+                                 "x-wealthsimple-client": "@wealthsimple/wealthsimple"},
+                        timeout=30)
+                    _ch = _ch_resp.json() or {}
+                except Exception:
+                    _ch = {}
+                if _ch.get("status") == "approved":
+                    break
+                if _ch.get("status") not in (None, "pending"):
+                    raise RuntimeError(f"Login approval failed: {str(_ch)[:300]}")
+                if time.monotonic() >= _deadline:
+                    raise RuntimeError(
+                        "Login approval timed out -- approve the sign-in prompt in the "
+                        "Wealthsimple mobile app promptly, then reconnect.")
+                time.sleep(3)
+            _retry_headers = {k: v for k, v in headers.items() if k != "x-wealthsimple-otp"}
+            _retry_headers["x-wealthsimple-login-challenge-id"] = _challenge_id
+            resp = self._token_post(payload, extra_headers=_retry_headers, profile="undefined")
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
         if resp.status_code >= 400 or not body.get("access_token"):
             otp_req = (resp.headers.get("X-Wealthsimple-OTP-Required")
                        or resp.headers.get("x-wealthsimple-otp-required") or "")
             hint = ""
-            if str(otp_req).lower() == "true" and not seed:
-                hint = (" Wealthsimple requires a second factor: provide your TOTP secret seed "
-                        "(Authenticator setup key), or approve the sign-in prompt in the "
-                        "Wealthsimple mobile app and retry.")
+            if body.get("error") == "invalid_grant":
+                hint = (" invalid_grant is generic: verify the password; a 6-digit code must be "
+                        "fresh (<30s, paste and Connect immediately); or leave code/seed blank "
+                        "and approve the sign-in prompt in the Wealthsimple app when it appears.")
+            elif str(otp_req).lower() == "true" and not _otp_value:
+                hint = (" Wealthsimple requires a second factor: enter the current 6-digit code "
+                        "(or a TOTP secret seed), or approve the sign-in prompt in the app.")
             elif str(otp_req).lower() == "true":
-                hint = " Wealthsimple rejected the TOTP code -- check the seed / clock and retry."
+                hint = " Wealthsimple rejected the TOTP code -- get a fresh code and retry immediately."
             raise RuntimeError(
                 f"Wealthsimple login failed (HTTP {resp.status_code}): {(resp.text or '')[:400]}{hint}")
         self._store_tokens(body)
