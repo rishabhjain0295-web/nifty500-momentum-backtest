@@ -111,14 +111,47 @@ def download_recent(ticker: str):
     return None
 
 
+def _normalise_index(index):
+    """Coerce an index (mixed strings/Timestamps/tz-aware, e.g. hourly CSVs
+    whose '+00:00'/'-04:00'/'-05:00' offsets span DST) to a single
+    tz-aware UTC DatetimeIndex. Without this, pd.read_csv(parse_dates=True)
+    can leave a mixed str/Timestamp object index and sort_index() crashes
+    with \"'<' not supported between instances of 'Timestamp' and 'str'\"
+    (fresh yfinance frames are tz-aware; stored CSV rows may parse as
+    strings when their offset differs from the first row's)."""
+    for kwargs in ({"format": "ISO8601"}, {}):
+        try:
+            out = pd.to_datetime(index, utc=True, errors="coerce", **kwargs)
+        except Exception:
+            continue
+        if len(out) == 0 or bool(out.notna().any()):
+            return out
+    return pd.to_datetime(index, utc=True, errors="coerce")
+
+
 def _merge_fresh(path: Path, fresh) -> bool:
     try:
         existing = pd.read_csv(path, index_col=0, parse_dates=True)
     except Exception:
         return False
+    existing.index = _normalise_index(existing.index)
+    existing = existing[existing.index.notna()]
+    fresh = fresh.copy()
+    fresh.index = _normalise_index(fresh.index)
+    fresh = fresh[fresh.index.notna()]
+    if fresh.empty:
+        return False
     fresh.index.name = existing.index.name
     combined = pd.concat([existing[~existing.index.isin(fresh.index)], fresh]).sort_index()
-    combined.to_csv(path)
+    # Write naive UTC wall-clock (the convention the hourly loaders already
+    # reduce tz-aware indexes to via tz_localize(None), and identical numbers
+    # for the '+00:00' files yfinance currently emits). Date-only (daily)
+    # files keep their exact 'YYYY-MM-DD' format -- no format churn.
+    combined.index = combined.index.tz_localize(None)
+    _all_midnight = bool(
+        ((combined.index.hour == 0) & (combined.index.minute == 0)
+         & (combined.index.second == 0) & (combined.index.nanosecond == 0)).all())
+    combined.to_csv(path, date_format="%Y-%m-%d" if _all_midnight else None)
     return True
 
 
