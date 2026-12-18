@@ -179,3 +179,71 @@ def _save_universe_choice(page_key: str) -> None:
     """on_change callback: persist this page's widget value as the shared
     selection, so other pages pick it up on their next sync."""
     st.session_state["universe_select"] = st.session_state[page_key]
+
+
+# --- Shared rebalancing-frequency selection (Backtest <-> Stock Ranker) ------
+# Same pattern as the universe sync above: per-page widget keys synced from
+# the shared "rebal_freq_select" value, so the Ranker's as-of period grid
+# (Weekly Fridays vs Monthly month-ends) matches the Backtest page's instead
+# of silently defaulting back to Monthly (e.g. Ranker stuck at 2026-11-30
+# while the app is in Weekly mode).
+def sync_freq_widget(page_key: str, options) -> str:
+    """Set this page's Rebalancing-frequency widget state from the shared
+    selection. Must be called BEFORE the radio is instantiated."""
+    shared = st.session_state.get("rebal_freq_select", "Monthly")
+    if shared not in options:
+        shared = "Monthly"
+    st.session_state["rebal_freq_select"] = shared
+    st.session_state[page_key] = shared
+    return shared
+
+
+def _save_freq_choice(page_key: str) -> None:
+    """on_change callback: persist this page's frequency as the shared
+    selection, so other pages pick it up on their next sync."""
+    st.session_state["rebal_freq_select"] = st.session_state[page_key]
+
+
+# --- Shared minimum-price filter (per universe) ------------------------------
+# The min-price DEFAULT differs by universe (Rs 10 IN / $1 US+CA / $0 CDRs),
+# so a single shared widget key would leak one market's value into another.
+# Store the chosen value per universe in a shared dict and sync each page's
+# widget from it (same before-instantiation pattern as the universe sync).
+def sync_min_price_widget(page_key: str, universe_label: str, default: float) -> float:
+    shared_map = st.session_state.get("min_price_by_universe") or {}
+    st.session_state["min_price_by_universe"] = shared_map
+    value = shared_map.get(universe_label, default)
+    st.session_state[page_key] = value
+    return value
+
+
+def _save_min_price_choice(page_key: str, universe_label: str) -> None:
+    shared_map = st.session_state.get("min_price_by_universe") or {}
+    shared_map[universe_label] = st.session_state[page_key]
+    st.session_state["min_price_by_universe"] = shared_map
+
+
+# --- Shared filter widgets (Backtest <-> Stock Ranker) -----------------------
+# Ranking filters (lookback/skip per frequency, ranking method, volatility /
+# sanity / 52-week / debt screens + thresholds, price field) are ONE logical
+# selection shared by the Backtest and Stock Ranker pages, stored as plain
+# session_state values under "flt_shared_<name>". A single shared widget KEY
+# does not survive the page switch when the two pages' widget parameters
+# differ at all (help text etc. -- verified live: volatility filter set on
+# Backtest came back OFF on the Ranker), so each page uses its OWN widget key
+# synced FROM the shared value before instantiation (sync_shared_widget) and
+# writing BACK via on_change (_save_shared_choice) -- the universe pattern.
+def sync_shared_widget(page_key: str, shared_key: str, default):
+    """Set this page's widget state from the shared filter value (seeding
+    the shared value with `default` on first use). Call BEFORE the widget
+    is instantiated in this run."""
+    if shared_key not in st.session_state:
+        st.session_state[shared_key] = default
+    st.session_state[page_key] = st.session_state[shared_key]
+    return st.session_state[shared_key]
+
+
+def _save_shared_choice(page_key: str, shared_key: str) -> None:
+    """on_change callback: persist this page's widget value as the shared
+    filter selection, so the other page picks it up on its next sync."""
+    st.session_state[shared_key] = st.session_state[page_key]

@@ -42,6 +42,9 @@ from backtest_engine import (
     stocks_dir_for_universe,
 )
 from streamlit_cache import (
+    _save_freq_choice,
+    _save_min_price_choice,
+    _save_shared_choice,
     _save_universe_choice,
     cached_load_ca_debt_ratios,
     cached_load_current_universe,
@@ -49,6 +52,9 @@ from streamlit_cache import (
     cached_load_prices,
     cached_load_universe_df,
     cached_load_universe_symbols,
+    sync_freq_widget,
+    sync_min_price_widget,
+    sync_shared_widget,
     sync_universe_widget,
 )
 
@@ -112,8 +118,10 @@ with st.sidebar:
         )
 
     st.header("Ranking parameters")
+    sync_freq_widget("ranker_rebal_freq", ["Monthly", "Weekly"])
     rebal_freq_label = st.radio(
-        "Rebalancing frequency", ["Monthly", "Weekly"], index=0,
+        "Rebalancing frequency", ["Monthly", "Weekly"], index=0, key="ranker_rebal_freq",
+        on_change=_save_freq_choice, args=("ranker_rebal_freq",),
         help="Weekly re-derives the ranking on a weekly price grid (lookback/skip in weeks, "
              "not months) and shows the ranking as of the latest complete WEEK instead of month."
     )
@@ -122,49 +130,75 @@ with st.sidebar:
     price_freq = "W-FRI" if is_weekly else "ME"
 
     if is_weekly:
+        sync_shared_widget("ranker_lookback_weeks", "flt_shared_lookback_weeks", 48)
         lookback_months = st.slider(
             "Trailing return lookback (weeks)", min_value=4, max_value=104, value=48, step=1,
+            key="ranker_lookback_weeks", on_change=_save_shared_choice,
+            args=("ranker_lookback_weeks", "flt_shared_lookback_weeks"),
             help="48 weeks is roughly an 11-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
+        sync_shared_widget("ranker_skip_weeks", "flt_shared_skip_weeks", 4)
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
+            key="ranker_skip_weeks", on_change=_save_shared_choice,
+            args=("ranker_skip_weeks", "flt_shared_skip_weeks"),
             help="Excludes the most recent N weeks from the lookback, to avoid short-term reversal effects."
         )
     else:
-        lookback_months = st.slider("Trailing return lookback (months)", min_value=1, max_value=24, value=10, step=1)
+        sync_shared_widget("ranker_lookback_months", "flt_shared_lookback_months", 10)
+        lookback_months = st.slider(
+            "Trailing return lookback (months)", min_value=1, max_value=24, value=10, step=1,
+            key="ranker_lookback_months", on_change=_save_shared_choice,
+            args=("ranker_lookback_months", "flt_shared_lookback_months"),
+        )
+        sync_shared_widget("ranker_skip_months", "flt_shared_skip_months", 1)
         skip_months = st.slider(
             "Skip period (months)", min_value=0, max_value=3, value=1, step=1,
+            key="ranker_skip_months", on_change=_save_shared_choice,
+            args=("ranker_skip_months", "flt_shared_skip_months"),
             help="Excludes the most recent N months from the lookback, to avoid short-term reversal effects."
         )
+    sync_min_price_widget("ranker_min_price", universe_label, default_min_price_for_universe(universe_label))
     min_price = st.number_input(
         f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,
         value=default_min_price_for_universe(universe_label), step=5.0,  # Rs10 IN / $1 US+CA / $0 CDRs (see app.py)
+        key="ranker_min_price", on_change=_save_min_price_choice,
+        args=("ranker_min_price", universe_label),
     )
 
     st.header("Volatility & risk-adjusted ranking")
+    sync_shared_widget("ranker_ranking_method", "flt_shared_ranking_method", "Absolute trailing return (default)")
     ranking_method_label = st.radio(
         "Ranking method", ["Absolute trailing return (default)", "Risk-adjusted (return / volatility)"],
-        index=0,
+        index=0, key="ranker_ranking_method", on_change=_save_shared_choice,
+        args=("ranker_ranking_method", "flt_shared_ranking_method"),
         help="Risk-adjusted divides each stock's trailing return by its own trailing ANNUALIZED "
              "volatility (std dev of the same lookback window's returns x sqrt(12)) -- a "
              "Sharpe-like score, favoring smoother trends over merely bigger ones. Stocks with "
              "zero/undefined volatility are excluded, since the ratio wouldn't be meaningful."
     )
     use_risk_adjusted = ranking_method_label.startswith("Risk-adjusted")
+    sync_shared_widget("ranker_vol_filter", "flt_shared_vol_filter", False)
     use_volatility_filter = st.checkbox(
-        "Volatility filter", value=False,
+        "Volatility filter", value=False, key="ranker_vol_filter",
+        on_change=_save_shared_choice, args=("ranker_vol_filter", "flt_shared_vol_filter"),
         help="Excludes any stock whose trailing annualized volatility (same definition as above) "
              "exceeds the threshold below, before ranking -- independent of the ranking method "
              "chosen above."
     )
     max_volatility_pct = None
     if use_volatility_filter:
+        sync_shared_widget("ranker_vol_pct", "flt_shared_vol_pct", 60.0)
         max_volatility_pct = st.slider(
             "Max annualized volatility (%)", min_value=10.0, max_value=200.0, value=60.0, step=5.0,
+            key="ranker_vol_pct", on_change=_save_shared_choice,
+            args=("ranker_vol_pct", "flt_shared_vol_pct"),
         )
 
+    sync_shared_widget("ranker_sanity_filter", "flt_shared_sanity_filter", True)
     use_return_sanity_filter = st.checkbox(
-        "Data sanity filter: exclude implausible trailing returns", value=True,
+        "Data sanity filter: exclude implausible trailing returns", value=True, key="ranker_sanity_filter",
+        on_change=_save_shared_choice, args=("ranker_sanity_filter", "flt_shared_sanity_filter"),
         help="Excludes a stock whose RAW trailing return exceeds the threshold below -- see "
              "the Backtest page's identical control for why (110 of ~1,089 symbols have an "
              "implausible, almost certainly data-artifact price jump somewhere in their "
@@ -172,20 +206,28 @@ with st.sidebar:
     )
     max_trailing_return_pct = None
     if use_return_sanity_filter:
+        sync_shared_widget("ranker_sanity_pct", "flt_shared_sanity_pct", 500.0)
         max_trailing_return_pct = st.slider(
             "Max trailing return (%)", min_value=100.0, max_value=2000.0, value=500.0, step=50.0,
+            key="ranker_sanity_pct", on_change=_save_shared_choice,
+            args=("ranker_sanity_pct", "flt_shared_sanity_pct"),
         )
 
+    sync_shared_widget("ranker_52w_filter", "flt_shared_52w_filter", False)
     use_52w_high_filter = st.checkbox(
-        "52-week high filter", value=False,
+        "52-week high filter", value=False, key="ranker_52w_filter",
+        on_change=_save_shared_choice, args=("ranker_52w_filter", "flt_shared_52w_filter"),
         help="Excludes a stock trading more than X% below its own trailing 52-week high -- see "
              "the Backtest page's identical control. Computed from real daily prices, not the "
              "monthly/weekly grid everything else here uses."
     )
     max_drawdown_from_52w_high_pct = None
     if use_52w_high_filter:
+        sync_shared_widget("ranker_52w_pct", "flt_shared_52w_pct", 10.0)
         max_drawdown_from_52w_high_pct = st.slider(
             "Max drawdown from 52-week high (%)", min_value=0.0, max_value=50.0, value=10.0, step=1.0,
+            key="ranker_52w_pct", on_change=_save_shared_choice,
+            args=("ranker_52w_pct", "flt_shared_52w_pct"),
             help="0% = the stock must be AT OR ABOVE its prior 52-week high today (a genuine new high).",
         )
 
@@ -195,21 +237,31 @@ with st.sidebar:
     debt_metric = "Debt / Equity"
     debt_ratio_series = None
     if universe_label == "Canada 500":
+        sync_shared_widget("ranker_debt_filter", "flt_shared_debt_filter", False)
         use_debt_filter = st.checkbox(
-            "Debt-ratio filter (Canada 500)", value=False,
-            key=f"debt_filter_{'weekly' if is_weekly else 'monthly'}",
+            "Debt-ratio filter (Canada 500)", value=False, key="ranker_debt_filter",
+            on_change=_save_shared_choice, args=("ranker_debt_filter", "flt_shared_debt_filter"),
             help="Excludes TSX names whose latest-annual debt ratio is at/above the threshold "
                  "below, before ranking. CDRs/no-data names exempt (fail-open). See Backtest page. "
                  "Off by default in both Monthly and Weekly modes -- turn on to apply."
         )
         if use_debt_filter:
+            sync_shared_widget("ranker_debt_metric", "flt_shared_debt_metric", "Debt / Equity")
             debt_metric = st.selectbox(
                 "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=1,
+                key="ranker_debt_metric", on_change=_save_shared_choice,
+                args=("ranker_debt_metric", "flt_shared_debt_metric"),
             )
-            max_debt_ratio_pct = st.number_input("Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0)
+            sync_shared_widget("ranker_debt_pct", "flt_shared_debt_pct", 20.0)
+            max_debt_ratio_pct = st.number_input(
+                "Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0, key="ranker_debt_pct",
+                on_change=_save_shared_choice, args=("ranker_debt_pct", "flt_shared_debt_pct"))
             debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
 
-    price_col = st.selectbox("Price field", ["Adj Close", "Close"], index=0)
+    sync_shared_widget("ranker_price_col", "flt_shared_price_col", "Adj Close")
+    price_col = st.selectbox(
+        "Price field", ["Adj Close", "Close"], index=0, key="ranker_price_col",
+        on_change=_save_shared_choice, args=("ranker_price_col", "flt_shared_price_col"))
     top_n = st.number_input("Highlight top N (buy zone)", min_value=1, max_value=100, value=10, step=1)
     exit_rank = st.number_input(
         "Exit rank threshold", min_value=int(top_n), max_value=500, value=18, step=1,
@@ -244,7 +296,8 @@ monthly_prices = cached_load_prices(price_col, price_freq, stocks_dir)
 # calendar label (its ranking window/min-price would use partial current-period
 # prices as if the period had ended) -- matches the Backtest page.
 monthly_prices = drop_incomplete_periods(monthly_prices)
-daily_prices_for_52w_high = cached_load_daily_prices(price_col, stocks_dir)[0] if use_52w_high_filter else None
+_daily_close = cached_load_daily_prices(price_col, stocks_dir)[0]
+daily_prices_for_52w_high = _daily_close if use_52w_high_filter else None
 if custom_as_of_date is not None:
     eligible_dates = monthly_prices.index[monthly_prices.index <= pd.Timestamp(custom_as_of_date)]
     if len(eligible_dates) == 0:
@@ -305,7 +358,18 @@ if custom_as_of_date is None and (ranked is None or ranked.empty) and len(monthl
             used_fallback_date = True
             break
 
-st.subheader(f"Ranking as of {as_of_date.date()}")
+# Header mirrors the Backtest page's Current-holdings caption: show the
+# ACTUAL last trading day the prices printed on; in Weekly mode also show
+# the Friday period-end label it belongs to (e.g. Thu data in the week
+# ending Fri) -- otherwise Ranker/Backtest as-of dates look mismatched.
+_past_daily = _daily_close.index[_daily_close.index <= as_of_date]
+_actual_asof = _past_daily.max() if len(_past_daily) else as_of_date
+_asof_text = (
+    f"Ranking as of {_actual_asof.date()} ({_actual_asof.day_name()}; "
+    f"week ending {as_of_date.date()} {as_of_date.day_name()})"
+    if is_weekly else f"Ranking as of {_actual_asof.date()}"
+)
+st.subheader(_asof_text)
 if used_fallback_date:
     st.caption(
         f"Note: the latest {period_word} in the dataset didn't have enough price data yet for "
