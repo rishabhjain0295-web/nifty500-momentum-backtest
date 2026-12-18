@@ -251,9 +251,16 @@ class KotakNeoClient:
         clear_session_cache()
 
     # -- transport ------------------------------------------------------------
-    def _headers(self) -> dict:
-        return {"Sid": self.session["sid"], "Auth": self.session["token"],
-                "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}
+    def _headers(self, include_consumer_key: bool = False) -> dict:
+        headers = {"Sid": self.session["sid"], "Auth": self.session["token"],
+                   "neo-fin-key": FIN_KEY, "Content-Type": "application/x-www-form-urlencoded"}
+        if include_consumer_key and self.consumer_key:
+            # Official SDK sends Authorization:<consumer_key> on order
+            # placement alongside Auth/Sid (services/order.py). Docs show
+            # session-only, but live 100008s suggest the order gateway may
+            # expect it too -- mirror the SDK exactly for order calls.
+            headers["Authorization"] = str(self.consumer_key).strip()
+        return headers
 
     def _raise_for_status(self, r, what: str) -> None:
         """Raise with Kotak's response body (not just the status line), so
@@ -283,13 +290,16 @@ class KotakNeoClient:
         self._raise_for_status(r, f"GET {path}")
         return r.json()
 
-    def _post_jdata(self, path: str, payload: dict, retry_424: bool = True) -> dict:
+    def _post_jdata(self, path: str, payload: dict, retry_424: bool = True,
+                    include_consumer_key: bool = False) -> dict:
         import requests
-        r = requests.post(f"{self.session['base_url']}{path}", headers=self._headers(),
+        r = requests.post(f"{self.session['base_url']}{path}",
+                          headers=self._headers(include_consumer_key=include_consumer_key),
                           timeout=30, data={"jData": json.dumps(payload)})
         if r.status_code == 424 and retry_424:
             time.sleep(3)
-            return self._post_jdata(path, payload, retry_424=False)
+            return self._post_jdata(path, payload, retry_424=False,
+                                    include_consumer_key=include_consumer_key)
         self._raise_for_status(r, f"POST {path}")
         return r.json()
 
@@ -580,10 +590,13 @@ class KotakNeoClient:
             "pf": "N", "pr": _pr, "pt": _pt, "qt": str(req.qty), "rt": req.validity,
             "tp": "0", "ts": f"{req.symbol}-EQ",
             "tt": "B" if req.side == "BUY" else "S",
-            "ig": req.tag or "", "os": "WEB",
+            # Official SDK sends os=ORDER_SOURCE ("NEOTRADEAPI"); mirror it
+            # exactly for order placement (docs curl example omits `os`).
+            "ig": req.tag or "", "os": "NEOTRADEAPI",
         }
         try:
-            resp = self._post_jdata("/quick/order/rule/ms/place", payload)
+            resp = self._post_jdata("/quick/order/rule/ms/place", payload,
+                                    include_consumer_key=True)
         except KotakSessionExpiredError as e:
             # Session was rejected before any order could be acked -- not
             # ambiguous execution; surface it so the caller forces re-auth.
