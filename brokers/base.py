@@ -27,6 +27,10 @@ class Holding:
     symbol: str
     qty: int
     avg_price: float | None = None
+    # User-tagged "do not trade" (e.g. LIQUIDBEES held as cash sweep, or
+    # long-term holdings outside the strategy): excluded from order-list
+    # diffs entirely -- no exit sells, and quantities don't offset buys.
+    do_not_trade: bool = False
     # Broker-reported latest/closing price for the held symbol when the
     # payload carries one (Kotak holdings: closingPrice). Used only as a
     # pricing fallback for held names outside a strategy's local dataset

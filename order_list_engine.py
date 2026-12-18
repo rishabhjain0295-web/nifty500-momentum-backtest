@@ -31,6 +31,7 @@ def build_order_list(
     capital: float,
     *,
     return_unpriced: bool = False,
+    excluded_symbols: set[str] | frozenset[str] | None = None,
 ) -> pd.DataFrame | tuple[pd.DataFrame, list[str]]:
     """One row per required market order to go from current -> target.
 
@@ -50,9 +51,20 @@ def build_order_list(
         excluded from the orders and reported via `return_unpriced`
         (second return value) for the caller to surface as a warning.
         Equal-weight slices are computed over the priced targets only.
+
+    `excluded_symbols` (user-tagged "do not trade", e.g. LIQUIDBEES):
+    removed from BOTH sides before diffing -- no exit sells are generated
+    for them and their held quantity never offsets a target buy. If a
+    tagged symbol is in the target, it is dropped from the target too
+    (target slices are computed over the remaining priced targets).
     """
     cols = ["symbol", "trading_symbol", "side", "qty",
             "est_price", "est_value", "weightage_pct", "reason"]
+    _excluded = {str(s).strip().upper() for s in (excluded_symbols or ())}
+    if _excluded:
+        target_symbols = [s for s in target_symbols if str(s).strip().upper() not in _excluded]
+        current_holdings = {s: q for s, q in current_holdings.items()
+                            if str(s).strip().upper() not in _excluded}
     if not target_symbols:
         empty = pd.DataFrame(columns=cols)
         return (empty, []) if return_unpriced else empty

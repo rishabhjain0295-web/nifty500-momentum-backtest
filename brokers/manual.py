@@ -27,6 +27,8 @@ class ManualBrokerClient:
         pass
 
     def get_holdings(self) -> dict[str, Holding]:
+        from brokers.do_not_trade import apply_do_not_trade
+
         if not self.holdings_csv:
             return {}
         df = pd.read_csv(self.holdings_csv, dtype={"Symbol": str}, keep_default_na=False)
@@ -42,7 +44,7 @@ class ManualBrokerClient:
                     float(avg) if avg not in (None, "") else None,
                     float(close) if close not in (None, "") else None,
                 )
-        return out
+        return apply_do_not_trade(out)
 
     def get_limits(self) -> Limits:
         return Limits(available_cash=None, raw={"note": "manual adapter: no live limits"})

@@ -14,6 +14,7 @@ __pycache__/
 .streamlit/secrets.toml
 .streamlit/kotak_session.json
 .streamlit/kotak_creds.json
+.streamlit/kotak_donottrade.json
 secrets/
 download_log.txt
 download_historical_log.txt

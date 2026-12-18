@@ -108,9 +108,10 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     session never makes the user retype them -- on auth failure the dialog
     restores the entered values, shows the error, and requires a fresh
     Connect (re-auth). Initial prefill also honours NEO_* env / local
-    [kotak_neo] secrets. Two-step: entering credentials + Connect
-    establishes today's session; the preview then diffs target vs LIVE
-    holdings; execution needs the explicit static-IP confirmation.
+    [kotak_neo] secrets. Entering credentials + Connect establishes
+    today's session; the preview (target vs LIVE holdings) then builds
+    automatically -- no separate generate step; execution needs the
+    explicit static-IP confirmation.
     Requires this host's public IP whitelisted with Kotak
     (More -> Trade API -> Add IP)."""
     from brokers.kotak_neo import (
@@ -256,59 +257,113 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
         st.rerun()
         return
 
-    if st.button("Generate preview vs my live holdings", width="stretch", type="primary"):
-        try:
-            _holdings = client.get_holdings()
-            current = {s: h.qty for s, h in _holdings.items()}
-            all_syms = sorted(set(target) | set(current))
-            live_q = client.get_quotes(all_syms)
-            # Per-symbol price merge: live quote -> local latest close ->
-            # broker holding closePrice. Held names outside the local
-            # dataset (LIQUIDBEES, recent listings) price off the broker
-            # row instead of aborting the whole preview.
-            close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
-            last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
-            prices = {}
-            for s in all_syms:
-                p = live_q.get(s) or last_c.get(s)
-                if not p:
-                    h = _holdings.get(s)
-                    p = h.close_price if h is not None else None
-                if p:
-                    prices[s] = float(p)
-            orders, _unpriced_targets = build_order_list(
-                target, current, prices, float(capital), return_unpriced=True)
-            if _unpriced_targets:
-                st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
-            _unpriced_exits = sorted(s for s in current if s not in target and s not in prices)
-            if _unpriced_exits:
-                st.warning(f"Held symbols with no reference price will be fully sold at market "
-                           f"(est. value unknown): {_unpriced_exits}")
-            # Limits/cash display is best-effort: a limits failure (other
-            # than an expired session, handled below) must not abort an
-            # otherwise-ready preview.
+    # Auto-build the preview as soon as we're connected -- no manual
+    # "Generate" step: the diff vs LIVE holdings is built the moment the
+    # dialog opens (and right after a fresh Connect). It rebuilds only when
+    # the cached preview is missing/stale for the current
+    # (target, as-of, capital, universe) key; the Place orders button and
+    # do-not-trade tag changes invalidate the cache, so reopening or
+    # retagging always re-diffs against live holdings.
+    _preview_key = (tuple(target), str(asof_date), float(capital), universe_label)
+    _cached_preview = st.session_state.get("kotak_preview")
+    if _cached_preview is None or _cached_preview.get("key") != _preview_key:
+        with st.spinner("Building preview vs your live Kotak holdings..."):
             try:
-                limits = client.get_limits()
-            except KotakSessionExpiredError:
-                raise
-            except Exception as _lim_e:
-                st.warning(f"Could not fetch available cash/limits ({_lim_e}) — preview continues without it.")
-                limits = None
-            st.session_state["kotak_preview"] = {
-                "orders": orders, "target": target, "asof": asof_date,
-                "cash": limits.available_cash if limits is not None else None,
-            }
-            st.rerun()
-        except KotakSessionExpiredError as e:
-            _force_reauth(f"Session expired/rejected — please reconnect. {e}")
-        except Exception as e:
-            st.error(f"Preview failed: {e}")
-            return
+                _holdings = client.get_holdings()
+                # "Do not trade" tags (persisted; LIQUIDBEES seeded): excluded
+                # from the diff entirely -- no sells, qty doesn't offset buys.
+                _excluded = {s for s, h in _holdings.items() if getattr(h, "do_not_trade", False)}
+                current = {s: h.qty for s, h in _holdings.items() if s not in _excluded}
+                all_syms = sorted(set(target) | set(current))
+                live_q = client.get_quotes(all_syms)
+                # Per-symbol price merge: live quote -> local latest close ->
+                # broker holding closePrice. Held names outside the local
+                # dataset (LIQUIDBEES, recent listings) price off the broker
+                # row instead of aborting the whole preview.
+                close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
+                last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
+                prices = {}
+                for s in all_syms:
+                    p = live_q.get(s) or last_c.get(s)
+                    if not p:
+                        h = _holdings.get(s)
+                        p = h.close_price if h is not None else None
+                    if p:
+                        prices[s] = float(p)
+                _built_orders, _unpriced_targets = build_order_list(
+                    target, current, prices, float(capital), return_unpriced=True,
+                    excluded_symbols=_excluded)
+                if _unpriced_targets:
+                    st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
+                _unpriced_exits = sorted(s for s in current if s not in target and s not in prices)
+                if _unpriced_exits:
+                    st.warning(f"Held symbols with no reference price will be fully sold at market "
+                               f"(est. value unknown): {_unpriced_exits}")
+                # Limits/cash display is best-effort: a limits failure (other
+                # than an expired session, handled below) must not abort an
+                # otherwise-ready preview.
+                try:
+                    limits = client.get_limits()
+                except KotakSessionExpiredError:
+                    raise
+                except Exception as _lim_e:
+                    st.warning(f"Could not fetch available cash/limits ({_lim_e}) — preview continues without it.")
+                    limits = None
+                st.session_state["kotak_preview"] = {
+                    "orders": _built_orders, "target": target, "asof": asof_date,
+                    "cash": limits.available_cash if limits is not None else None,
+                    "excluded": sorted(_excluded),
+                    "excluded_holdings": _holdings,
+                    "key": _preview_key,
+                }
+            except KotakSessionExpiredError as e:
+                _force_reauth(f"Session expired/rejected — please reconnect. {e}")
+            except Exception as e:
+                st.error(f"Preview failed: {e}")
+                if st.button("Retry preview", width="stretch", type="primary"):
+                    st.session_state.pop("kotak_preview", None)
+                    st.rerun()
+                return
 
     preview = st.session_state.get("kotak_preview")
     if preview is None:
-        st.caption("Click Generate to diff the target against your live Kotak holdings.")
+        st.caption("Building preview vs your live Kotak holdings...")
         return
+    # --- Do-not-trade tags (persisted; LIQUIDBEES seeded by default) ------
+    _all_holdings = preview.get("excluded_holdings") or {}
+    _tagged = set(preview.get("excluded") or [])
+    if _all_holdings:
+        st.divider()
+        st.markdown("**Your holdings — tag “do not trade” to exclude a name from all future previews**")
+        _rows = []
+        for _s in sorted(_all_holdings):
+            _h = _all_holdings[_s]
+            _rows.append({
+                "Symbol": _s,
+                "Qty": _h.qty,
+                "Do not trade": _s in _tagged,
+            })
+        _edited = st.data_editor(
+            pd.DataFrame(_rows), key="kotak_donottrade_editor", hide_index=True,
+            width="stretch", height=min(220, 60 + 32 * len(_rows)),
+            column_config={
+                "Symbol": st.column_config.TextColumn(disabled=True),
+                "Qty": st.column_config.NumberColumn(disabled=True),
+                "Do not trade": st.column_config.CheckboxColumn(default=False),
+            },
+        )
+        _new_tags = {str(r["Symbol"]).strip().upper() for _, r in _edited.iterrows() if bool(r["Do not trade"])}
+        if _new_tags != _tagged:
+            from brokers.do_not_trade import save_do_not_trade
+
+            save_do_not_trade(_new_tags)
+            # Invalidate the cached preview: auto-rebuilds on the rerun
+            # with the new tags applied (no manual regenerate step).
+            st.session_state.pop("kotak_preview", None)
+            st.info("Tags saved — rebuilding preview...")
+            st.rerun()
+    elif _tagged:
+        st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
     orders = preview["orders"]
     buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
     sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
@@ -1432,10 +1487,15 @@ else:
                 # --- Place orders via Kotak Neo (India only; see dialog) ---
                 if st.button("📋 Place orders (Kotak Neo)", key="place_orders_btn",
                              disabled=is_non_india or last_holdings == ["GOLD"],
-                             help="Opens a dialog: enter Kotak Neo credentials, connect, "
-                                  "preview the diff vs your live holdings, then execute "
-                                  "market orders. Requires this host's IP whitelisted with Kotak."):
+                             help="Opens a dialog: connect to Kotak Neo (credentials asked "
+                                  "in the popup), the order preview vs your live holdings "
+                                  "builds automatically, then execute with confirmation. "
+                                  "Requires this host's IP whitelisted with Kotak."):
                     st.session_state["show_kotak_dialog"] = True
+                    # Fresh diff every time the dialog is (re)opened: drop
+                    # any cached preview so it auto-rebuilds from live
+                    # holdings/quotes instead of re-showing the old one.
+                    st.session_state.pop("kotak_preview", None)
                 if is_non_india:
                     st.caption("Broker execution is India-only (Kotak Neo adapter); US/Canada universes use the Manual page/CSV lists.")
                 if st.session_state.get("broker_exec_results"):

@@ -335,6 +335,8 @@ class KotakNeoClient:
 
     # -- queries ---------------------------------------------------------------
     def get_holdings(self) -> dict[str, Holding]:
+        from brokers.do_not_trade import apply_do_not_trade
+
         try:
             resp = self._get("/portfolio/v1/holdings")
         except KotakSessionExpiredError:
@@ -351,6 +353,7 @@ class KotakNeoClient:
         if isinstance(rows, dict):  # defensive: some shapes nest the list
             rows = rows.get("holdings") or rows.get("data") or []
         out = {}
+        # (do_not_trade flags applied at return below)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -370,7 +373,7 @@ class KotakNeoClient:
                 out[sym] = Holding(sym, qty,
                                    float(avg) if avg is not None else None,
                                    close_price if close_price and close_price > 0 else None)
-        return out
+        return apply_do_not_trade(out)
 
     def get_limits(self) -> Limits:
         resp = self._post_jdata("/quick/user/limits",

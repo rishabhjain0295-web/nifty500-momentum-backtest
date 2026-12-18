@@ -76,6 +76,9 @@ def main() -> None:
     ap.add_argument("--max-debt-ratio", type=float, default=None,
                     help="Canada 500 debt/equity screen %% (default: 20 for Canada 500)")
     ap.add_argument("--holdings", default=None, help="manual broker: CSV with Symbol,Qty[,AvgPrice]")
+    ap.add_argument("--exclude", default=None,
+                    help="comma-separated symbols to never trade (do-not-trade tags; "
+                         "merged with the persisted tag store, LIQUIDBEES default)")
     ap.add_argument("--execute", action="store_true",
                     help="place the orders for real (kotak_neo only; static-IP host required by SEBI rules)")
     ap.add_argument("--limit-touch", action="store_true",
@@ -100,7 +103,17 @@ def main() -> None:
     broker.connect()
     try:
         current_holdings = broker.get_holdings()
-        current = {s: h.qty for s, h in current_holdings.items()}
+        # Do-not-trade tags: persisted store (LIQUIDBEES default) merged
+        # with any --exclude symbols; tagged names never traded.
+        from brokers.do_not_trade import load_do_not_trade
+
+        _excluded = {str(s).strip().upper() for s in load_do_not_trade()}
+        if getattr(args, "exclude", None):
+            _excluded |= {s.strip().upper() for s in args.exclude.split(",") if s.strip()}
+        _tagged_held = sorted(s for s in current_holdings if s.strip().upper() in _excluded)
+        current = {s: h.qty for s, h in current_holdings.items() if s.strip().upper() not in _excluded}
+        if _tagged_held:
+            print(f"Do-not-trade (excluded from orders): {_tagged_held}")
         all_syms = sorted(set(target) | set(current))
         live_quotes = broker.get_quotes(all_syms)
         # Per-symbol merge (never all-or-nothing): live quote -> broker
@@ -120,7 +133,8 @@ def main() -> None:
             print(f"Warning: could not fetch limits ({e}) -- continuing without cash display.")
             limits = None
         orders, unpriced_targets = build_order_list(
-            target, current, prices, args.capital, return_unpriced=True)  # type: ignore[arg-type]
+            target, current, prices, args.capital, return_unpriced=True,
+            excluded_symbols=_excluded)  # type: ignore[arg-type]
         _unpriced_exits = sorted(s for s in current
                                  if s not in target and s not in prices)
         if unpriced_targets:
