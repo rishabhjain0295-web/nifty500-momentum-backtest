@@ -118,10 +118,10 @@ with st.sidebar:
         )
 
     st.header("Ranking parameters")
-    sync_freq_widget("ranker_rebal_freq", ["Monthly", "Weekly"])
+    sync_freq_widget("ranker_rebal_freq", ["Monthly", "Weekly"], universe_label)
     rebal_freq_label = st.radio(
         "Rebalancing frequency", ["Monthly", "Weekly"], index=0, key="ranker_rebal_freq",
-        on_change=_save_freq_choice, args=("ranker_rebal_freq",),
+        on_change=_save_freq_choice, args=("ranker_rebal_freq", universe_label),
         help="Weekly re-derives the ranking on a weekly price grid (lookback/skip in weeks, "
              "not months) and shows the ranking as of the latest complete WEEK instead of month."
     )

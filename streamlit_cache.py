@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from pathlib import Path
+from typing import Optional
 
 from backtest_engine import (
     HOURLY_DIR,
@@ -182,26 +183,83 @@ def _save_universe_choice(page_key: str) -> None:
 
 
 # --- Shared rebalancing-frequency selection (Backtest <-> Stock Ranker) ------
-# Same pattern as the universe sync above: per-page widget keys synced from
-# the shared "rebal_freq_select" value, so the Ranker's as-of period grid
-# (Weekly Fridays vs Monthly month-ends) matches the Backtest page's instead
-# of silently defaulting back to Monthly (e.g. Ranker stuck at 2026-11-30
-# while the app is in Weekly mode).
-def sync_freq_widget(page_key: str, options) -> str:
+# Same pattern as the universe sync above: per-page widget keys synced from a
+# shared selection, so the Ranker's as-of period grid (Weekly Fridays vs
+# Monthly month-ends) matches the Backtest page's instead of silently
+# defaulting back to Monthly (e.g. Ranker stuck at 2026-11-30 while the app
+# is in Weekly mode). Stored per universe so Canada 500 can default to
+# Weekly while the Indian universes keep Monthly, and a user's explicit
+# choice for one universe doesn't leak into another.
+DEFAULT_FREQ_BY_UNIVERSE = {"Canada 500": "Weekly"}
+
+
+def default_freq_for_universe(universe_label: str) -> str:
+    return DEFAULT_FREQ_BY_UNIVERSE.get(universe_label, "Monthly")
+
+
+def sync_freq_widget(page_key: str, options, universe_label: Optional[str] = None) -> str:
     """Set this page's Rebalancing-frequency widget state from the shared
-    selection. Must be called BEFORE the radio is instantiated."""
-    shared = st.session_state.get("rebal_freq_select", "Monthly")
+    selection. Must be called BEFORE the radio is instantiated.
+
+    With ``universe_label``, the value is read from (and written back to)
+    the per-universe map, falling back to Canada 500 -> Weekly / others ->
+    Monthly. Without it, the legacy single global value is used."""
+    if universe_label is None:
+        shared = st.session_state.get("rebal_freq_select", "Monthly")
+        if shared not in options:
+            shared = "Monthly"
+        st.session_state["rebal_freq_select"] = shared
+        st.session_state[page_key] = shared
+        return shared
+    freq_map = st.session_state.get("rebal_freq_by_universe") or {}
+    st.session_state["rebal_freq_by_universe"] = freq_map
+    default = default_freq_for_universe(universe_label)
+    shared = freq_map.get(universe_label, default)
     if shared not in options:
-        shared = "Monthly"
+        shared = default if default in options else "Monthly"
+    freq_map[universe_label] = shared
     st.session_state["rebal_freq_select"] = shared
     st.session_state[page_key] = shared
     return shared
 
 
-def _save_freq_choice(page_key: str) -> None:
+def _save_freq_choice(page_key: str, universe_label: Optional[str] = None) -> None:
     """on_change callback: persist this page's frequency as the shared
-    selection, so other pages pick it up on their next sync."""
-    st.session_state["rebal_freq_select"] = st.session_state[page_key]
+    selection (per universe when a label is supplied), so other pages pick
+    it up on their next sync."""
+    value = st.session_state[page_key]
+    st.session_state["rebal_freq_select"] = value
+    if universe_label is not None:
+        freq_map = st.session_state.get("rebal_freq_by_universe") or {}
+        freq_map[universe_label] = value
+        st.session_state["rebal_freq_by_universe"] = freq_map
+
+
+# --- Starting capital default (per universe) ---------------------------------
+# Canada 500 starts at CAD 5,000 (matches the small Wealthsimple personal
+# account used for live rebalances); other universes keep Rs 1,00,000.
+DEFAULT_START_CAPITAL_BY_UNIVERSE = {"Canada 500": 5_000.0}
+
+
+def default_start_capital_for_universe(universe_label: str) -> float:
+    return float(DEFAULT_START_CAPITAL_BY_UNIVERSE.get(universe_label, 100_000.0))
+
+
+def sync_start_capital_widget(page_key: str, universe_label: str) -> float:
+    """Set the Starting-capital widget from the per-universe default/map.
+    Must be called BEFORE the number_input is instantiated."""
+    cap_map = st.session_state.get("start_capital_by_universe") or {}
+    st.session_state["start_capital_by_universe"] = cap_map
+    value = cap_map.get(universe_label, default_start_capital_for_universe(universe_label))
+    st.session_state[page_key] = float(value)
+    return float(value)
+
+
+def _save_start_capital_choice(page_key: str, universe_label: str) -> None:
+    """on_change callback: remember this universe's edited starting capital."""
+    cap_map = st.session_state.get("start_capital_by_universe") or {}
+    cap_map[universe_label] = float(st.session_state[page_key])
+    st.session_state["start_capital_by_universe"] = cap_map
 
 
 # --- Shared minimum-price filter (per universe) ------------------------------

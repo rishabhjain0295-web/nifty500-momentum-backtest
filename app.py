@@ -64,6 +64,7 @@ from streamlit_cache import (
     _save_freq_choice,
     _save_min_price_choice,
     _save_shared_choice,
+    _save_start_capital_choice,
     _save_universe_choice,
     cached_load_benchmark,
     cached_load_ca_debt_ratios,
@@ -76,6 +77,7 @@ from streamlit_cache import (
     sync_freq_widget,
     sync_min_price_widget,
     sync_shared_widget,
+    sync_start_capital_widget,
     sync_universe_widget,
 )
 from tax_cost_engine import CostParams, TaxParams, simulate_costs_and_taxes
@@ -1255,10 +1257,10 @@ with st.sidebar:
     st.header("Strategy parameters")
     n_stocks = st.slider("Number of stocks held", min_value=5, max_value=100, value=10, step=5)
 
-    sync_freq_widget("app_rebal_freq", ["Monthly", "Weekly"])
+    sync_freq_widget("app_rebal_freq", ["Monthly", "Weekly"], universe_label)
     rebal_freq_label = st.radio(
         "Rebalancing frequency", ["Monthly", "Weekly"], index=0, key="app_rebal_freq",
-        on_change=_save_freq_choice, args=("app_rebal_freq",),
+        on_change=_save_freq_choice, args=("app_rebal_freq", universe_label),
         help="Weekly re-derives the entire strategy (price series, ranking lookback/skip, "
              "rebalancing) on a weekly grid instead of monthly -- not just a faster rebalance "
              "of the same monthly ranking. The GOLDBEES regime filter isn't available in weekly "
@@ -2021,8 +2023,15 @@ else:
     strat_cum = (1 + strat_rets).cumprod()
 
     st.subheader("Investment value")
+    # Canada 500 defaults to CAD 5,000 (small personal broker account);
+    # other universes keep the existing 1,00,000 default. Edits are kept per
+    # universe so switching universes doesn't leak one market's capital into
+    # another (same pattern as min price / frequency).
+    start_capital_default = sync_start_capital_widget("app_start_capital", universe_label)
     start_capital = st.number_input(
-        f"Starting capital ({_ccy})", min_value=1_000.0, value=100_000.0, step=10_000.0,
+        f"Starting capital ({_ccy})", min_value=1_000.0, value=start_capital_default, step=1_000.0,
+        key="app_start_capital",
+        on_change=_save_start_capital_choice, args=("app_start_capital", universe_label),
         help="What this becomes today, compounding at the strategy's own gross returns shown below."
     )
     final_value = start_capital * strat_cum.iloc[-1]
