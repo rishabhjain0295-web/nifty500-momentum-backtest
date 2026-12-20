@@ -108,8 +108,7 @@ def fmt_ratio(x: float) -> str:
     return "-" if pd.isna(x) else f"{x:.2f}"
 
 
-def rank_annotations(rankings_history, n_stocks: int, use_exit_band: bool,
-                     exit_band_pct: float) -> dict[str, dict[str, object]]:
+def rank_annotations(rankings_history, n_stocks: int, exit_rank: int) -> dict[str, dict[str, object]]:
     """Rank + zone from the ranking the backtest ALREADY computed.
 
     No compute_momentum_ranking call here: rankings_history comes straight
@@ -119,9 +118,6 @@ def rank_annotations(rankings_history, n_stocks: int, use_exit_band: bool,
     """
     if not rankings_history:
         return {}
-    exit_rank = n_stocks
-    if use_exit_band and exit_band_pct > 0:
-        exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
     out: dict[str, dict[str, object]] = {}
     for pos, sym in enumerate(rankings_history[-1][1].index, start=1):
         zone = "BUY" if pos <= n_stocks else "HOLD" if pos <= exit_rank else "OUT"
@@ -2250,8 +2246,10 @@ else:
     # Rank/zone annotations for the Current holdings table and the order
     # preview. Zero extra ranking work: this is the Series run_backtest
     # already computed at the last rebalance.
-    rank_info = rank_annotations(
-        rankings_history, n_stocks, use_exit_band, exit_band_pct)
+    exit_rank = n_stocks
+    if use_exit_band and exit_band_pct > 0:
+        exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
+    rank_info = rank_annotations(rankings_history, n_stocks, exit_rank)
     last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
     trade_trading_dates = (
         daily_close.index if daily_close is not None
@@ -2261,6 +2259,14 @@ else:
         monthly_prices, strat_rets, complete_holdings, n_stocks, trade_log_capital,
         trading_dates=trade_trading_dates,
     )
+    # Map the ACTUAL trading day of each rebalance label to the ranking the
+    # backtest already computed at that rebalance. Used to annotate each
+    # trade with its entry/exit rank -- still zero extra ranking calls.
+    rank_maps_by_date: dict[pd.Timestamp, dict[str, int]] = {}
+    for label, series in rankings_history:
+        _past = trade_trading_dates[trade_trading_dates <= label]
+        _actual = _past.max() if len(_past) else label
+        rank_maps_by_date[_actual] = {str(s): i + 1 for i, s in enumerate(series.index)}
     if trade_log.empty:
         st.caption("No trades yet with these parameters.")
     else:
@@ -2280,16 +2286,57 @@ else:
             .sort_values(["_is_open", "entry_date"], ascending=[False, False])
             .drop(columns="_is_open")
         )
+        # Rank columns come from the rankings run_backtest already computed:
+        # Entry/Exit rank at that rebalance, Current rank/zone from the last
+        # one. Same highlighting as the old ranker table (green BUY, amber
+        # HOLD, red if still held but outside the exit zone).
+        entry_ranks, exit_ranks = [], []
+        for _sym, _entry, _exit in zip(display_log["symbol"], display_log["entry_date"],
+                                       display_log["exit_date"]):
+            entry_ranks.append(rank_maps_by_date.get(_entry, {}).get(_sym))
+            exit_ranks.append(rank_maps_by_date.get(_exit, {}).get(_sym)
+                              if pd.notna(_exit) else None)
+        display_log["Entry rank"] = entry_ranks
+        display_log["Exit rank"] = exit_ranks
+        display_log["Current rank"] = display_log["symbol"].map(
+            lambda s: rank_info.get(s, {}).get("rank"))
+        display_log["Current zone"] = display_log["symbol"].map(
+            lambda s: rank_info.get(s, {}).get("zone", ""))
+        display_log["In portfolio"] = display_log["symbol"].apply(
+            lambda s: "Yes" if s in last_holdings else "")
+
+        def _rank_fmt(v) -> str:
+            return "" if pd.isna(v) else f"{int(v)}"
+
+        def _highlight_trade(row: pd.Series) -> list:
+            rank = row["Current rank"]
+            if pd.isna(rank):
+                return [""] * len(row)
+            r = int(rank)
+            if row["In portfolio"] == "Yes" and r > exit_rank:
+                return ["background-color: rgba(220, 53, 69, 0.25)"] * len(row)
+            if r <= n_stocks:
+                return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
+            if r <= exit_rank:
+                return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
+            return [""] * len(row)
+
+        st.caption(
+            "Entry/Exit rank are from the ranking computed at that rebalance; Current rank/zone "
+            "from the last one (no extra ranking run). Green = buy zone, amber = hold zone, "
+            "red = still held but outside the exit zone."
+        )
         st.dataframe(
             display_log.style.format({
                 "entry_price": "{:.2f}", "exit_price": "{:.2f}", "qty": "{:.1f}",
                 "pnl_rs": f"{_ccy} {{:,.0f}}", "pnl_pct": "{:.2%}",
-            }),
-            hide_index=True, height=400,
+                "Entry rank": _rank_fmt, "Exit rank": _rank_fmt, "Current rank": _rank_fmt,
+            }).apply(_highlight_trade, axis=1),
+            hide_index=True, height=400, width="stretch",
         )
         st.download_button(
             "Download all trades as CSV",
-            trade_log.to_csv(index=False).encode("utf-8"),
+            display_log.to_csv(index=False).encode("utf-8"),
             file_name="all_trades.csv",
             mime="text/csv",
         )

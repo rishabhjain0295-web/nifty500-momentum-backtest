@@ -84,7 +84,8 @@ two US counterparts to this app's two headline Indian universes, paired by size,
 Canadian broad-market equivalent of the S&P 500. There is no separate ranker page or
 ranking table: the backtest's own last-rebalance ranking annotates **Current holdings**
 and the **Place orders** preview with rank/zone, and that preview shows live holdings →
-target quantities → exact orders in one table. No ranking is recomputed.
+target quantities → exact orders in one table. **All trades** also carries Entry/Exit rank
+and Current rank/zone with the same green/amber/red zone highlights. No ranking is recomputed.
 
 | Universe           | Matched to   | Benchmark shown        | Constituents (`data/universes/`) | Prices (`data/…`)   |
 |--------------------|--------------|------------------------|----------------------------------|---------------------|
