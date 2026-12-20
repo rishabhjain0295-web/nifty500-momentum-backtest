@@ -10,7 +10,10 @@ and whether to enforce point-in-time index membership), and see the
 resulting strategy performance vs. the benchmark update live -- the
 Nifty 500 by default, or the matched US index (S&P 500 for the S&P 500
 universe, NASDAQ-100 for NASDAQ-100, Nifty 100 for Nifty 100; every other
-universe keeps the Nifty 500 benchmark, as before).
+universe keeps the Nifty 500 benchmark, as before). Current holdings are
+annotated with rank/zone from the backtest's own last rebalance, and the
+Place orders dialog shows live holdings -> target quantities -> exact orders
+in one table (no separate ranking page/table).
 
 Rebalancing frequency is itself customizable -- Monthly (the original
 mode, hold 1-12 months, lookback 1-24 months) or Weekly (hold 1-6 weeks,
@@ -39,7 +42,6 @@ from backtest_engine import (
     benchmark_file_for_universe,
     benchmark_label_for_universe,
     build_trade_log,
-    compute_trailing_volatility,
     load_wide_daily_field,
     drop_incomplete_periods,
     ensure_mutual_fund_data,
@@ -74,8 +76,6 @@ from streamlit_cache import (
     cached_load_membership,
     cached_load_mutual_fund_nav,
     cached_load_prices,
-    cached_load_current_universe,
-    cached_load_universe_df,
     cached_load_universe_symbols,
     sync_freq_widget,
     sync_min_price_widget,
@@ -108,6 +108,111 @@ def fmt_ratio(x: float) -> str:
     return "-" if pd.isna(x) else f"{x:.2f}"
 
 
+def rank_annotations(rankings_history, n_stocks: int, use_exit_band: bool,
+                     exit_band_pct: float) -> dict[str, dict[str, object]]:
+    """Rank + zone from the ranking the backtest ALREADY computed.
+
+    No compute_momentum_ranking call here: rankings_history comes straight
+    out of run_backtest(..., return_rankings=True). Used to annotate the
+    Current holdings table and the order preview, instead of showing a
+    second standalone ranking table.
+    """
+    if not rankings_history:
+        return {}
+    exit_rank = n_stocks
+    if use_exit_band and exit_band_pct > 0:
+        exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
+    out: dict[str, dict[str, object]] = {}
+    for pos, sym in enumerate(rankings_history[-1][1].index, start=1):
+        zone = "BUY" if pos <= n_stocks else "HOLD" if pos <= exit_rank else "OUT"
+        out[str(sym)] = {"rank": pos, "zone": zone}
+    return out
+
+
+def holdings_to_orders_view(all_holdings: dict, excluded: set[str], target: list[str],
+                            orders: pd.DataFrame, rank_info: dict[str, dict[str, object]],
+                            ccy: str) -> pd.DataFrame:
+    """ONE table: live holdings -> target portfolio -> exact orders to queue.
+
+    Replaces the old separate "your holdings" and "orders" tables in the
+    broker dialogs. Target qty is derived from the order delta, so the row
+    shows both where you are and where this rebalance would put you.
+    """
+    target_set = {str(s) for s in target}
+    by_symbol = {str(r.symbol): r for r in orders.itertuples()}
+    approx_w = f"~{100.0 / len(target_set):.2f}" if target_set else ""
+    rows: list[dict[str, object]] = []
+    for sym in sorted(set(all_holdings) | target_set):
+        h = all_holdings.get(sym)
+        cur_qty = int(h.qty) if h is not None else 0
+        o = by_symbol.get(sym)
+        tagged = sym in excluded
+        in_target = sym in target_set
+        if o is not None:
+            tgt_qty = cur_qty + (int(o.qty) if o.side == "BUY" else -int(o.qty))
+            action = str(o.side)
+            order_qty = int(o.qty)
+            est_price = (f"{ccy} {float(o.est_price):,.2f}"
+                         if float(o.est_price or 0) > 0 else "unknown")
+            est_value = (f"{ccy} {float(o.est_value):,.0f}"
+                         if float(o.est_value or 0) > 0 else "unknown")
+            weight = f"{float(o.weightage_pct):.2f}" if in_target else ""
+        elif tagged:
+            tgt_qty, action, order_qty, est_price, est_value, weight = (
+                cur_qty, "DO NOT TRADE", 0, "", "", "")
+        elif in_target:
+            tgt_qty, action, order_qty = cur_qty, "HOLD", 0
+            est_price = est_value = ""
+            weight = approx_w
+        else:
+            tgt_qty, action, order_qty = 0, "—", 0
+            est_price = est_value = weight = ""
+        r = rank_info.get(sym, {})
+        rows.append({
+            "Symbol": sym,
+            "Current qty": cur_qty,
+            "Target qty": tgt_qty,
+            "Rank": r.get("rank", ""),
+            "Zone": r.get("zone", ""),
+            "Action": action,
+            "Order qty": order_qty,
+            "Est price": est_price,
+            "Est value": est_value,
+            "Target wt %": weight,
+            "Do not trade": tagged,
+        })
+    df = pd.DataFrame(rows, columns=[
+        "Symbol", "Current qty", "Target qty", "Rank", "Zone", "Action",
+        "Order qty", "Est price", "Est value", "Target wt %", "Do not trade",
+    ])
+    priority = {"SELL": 0, "BUY": 1, "HOLD": 2, "DO NOT TRADE": 3, "NO PRICE": 4, "—": 5}
+    df["_p"] = df["Action"].map(priority).fillna(9)
+    return df.sort_values(["_p", "Symbol"]).drop(columns="_p").reset_index(drop=True)
+
+
+def render_holdings_orders_table(view: pd.DataFrame, editor_key: str) -> set[str]:
+    """Render the single holdings->orders editor; return newly tagged symbols."""
+    edited = st.data_editor(
+        view, key=editor_key, hide_index=True, width="stretch",
+        height=min(420, 80 + 34 * len(view)),
+        column_config={
+            "Symbol": st.column_config.TextColumn(disabled=True),
+            "Current qty": st.column_config.NumberColumn(disabled=True),
+            "Target qty": st.column_config.NumberColumn(disabled=True),
+            "Rank": st.column_config.TextColumn(disabled=True),
+            "Zone": st.column_config.TextColumn(disabled=True),
+            "Action": st.column_config.TextColumn(disabled=True),
+            "Order qty": st.column_config.NumberColumn(disabled=True),
+            "Est price": st.column_config.TextColumn(disabled=True),
+            "Est value": st.column_config.TextColumn(disabled=True),
+            "Target wt %": st.column_config.TextColumn(disabled=True),
+            "Do not trade": st.column_config.CheckboxColumn(default=False),
+        },
+    )
+    return {str(r["Symbol"]).strip().upper()
+            for _, r in edited.iterrows() if bool(r["Do not trade"])}
+
+
 st.title(f"{_universe_for_title} Momentum Backtest")
 
 
@@ -119,7 +224,7 @@ def _clear_kotak_dialog_flag() -> None:
 
 
 @st.dialog("Place orders — Kotak Neo", width="large", on_dismiss=_clear_kotak_dialog_flag)
-def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
+def _kotak_orders_dialog(target, asof_date, n_stocks, capital, rank_info=None):
     """Connect-to-Kotak + preview + execute flow (India universes only).
 
     Credentials are asked HERE (the popup) and remembered in this browser
@@ -368,73 +473,47 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
     if preview is None:
         st.caption("Building preview vs your live Kotak holdings...")
         return
-    # --- Do-not-trade tags (persisted; LIQUIDBEES seeded by default) ------
+    # --- ONE table: live holdings -> target -> exact orders to queue ----------
     _all_holdings = preview.get("excluded_holdings") or {}
     _tagged = set(preview.get("excluded") or [])
-    if _all_holdings:
-        st.divider()
-        st.markdown("**Your holdings — tag “do not trade” to exclude a name from all future previews**")
-        _rows = []
-        for _s in sorted(_all_holdings):
-            _h = _all_holdings[_s]
-            _rows.append({
-                "Symbol": _s,
-                "Qty": _h.qty,
-                "Do not trade": _s in _tagged,
-            })
-        _edited = st.data_editor(
-            pd.DataFrame(_rows), key="kotak_donottrade_editor", hide_index=True,
-            width="stretch", height=min(220, 60 + 32 * len(_rows)),
-            column_config={
-                "Symbol": st.column_config.TextColumn(disabled=True),
-                "Qty": st.column_config.NumberColumn(disabled=True),
-                "Do not trade": st.column_config.CheckboxColumn(default=False),
-            },
-        )
-        _new_tags = {str(r["Symbol"]).strip().upper() for _, r in _edited.iterrows() if bool(r["Do not trade"])}
-        if _new_tags != _tagged:
-            from brokers.do_not_trade import save_do_not_trade
-
-            save_do_not_trade(_new_tags)
-            # Invalidate the cached preview: auto-rebuilds on the rerun
-            # with the new tags applied (no manual regenerate step).
-            st.session_state.pop("kotak_preview", None)
-            st.info("Tags saved — rebuilding preview...")
-            _dialog_rerun()
-    elif _tagged:
-        st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
     orders = preview["orders"]
     buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
     sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
     _net = buy_v - sell_v
-    # Holdings-only view: no demat cash/limits anywhere in this preview.
+    # Holdings-only sizing: no demat cash/limits anywhere in this preview.
     _holdings_value = float(preview.get("holdings_value") or 0.0)
     _unrealised_pnl = float(preview.get("unrealised_pnl") or 0.0)
-    _summary = pd.DataFrame([
-        {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy})": f"{_holdings_value:,.0f}"},
-        {"Item": "…of which unrealised P&L vs avg cost (realises on sell)", f"Amount ({_ccy})": f"{_unrealised_pnl:,.0f}"},
-        {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy})": f"{sell_v:,.0f}"},
-        {"Item": "Buy orders (est. cost)", f"Amount ({_ccy})": f"{buy_v:,.0f}"},
-        {"Item": "Net (buys − sells)", f"Amount ({_ccy})": f"{_net:,.0f}"},
-        {"Item": "Est. holdings value after execution", f"Amount ({_ccy})": f"{_holdings_value + _net:,.0f}"},
-    ])
-    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on trador holdings value {_ccy} {_holdings_value:,.0f} (cash ignored)")
-    st.dataframe(_summary, hide_index=True, width="stretch")
+    st.divider()
+    st.markdown("**Current holdings → target portfolio — orders ready to queue**")
+    st.caption("Tick “Do not trade” on any row to exclude it from the diff and all future "
+               "previews. Target qty comes from the same sizing that produced the orders.")
+    _view = holdings_to_orders_view(
+        _all_holdings, _tagged, preview["target"], orders, rank_info or {}, _ccy)
+    if len(_view):
+        _new_tags = render_holdings_orders_table(_view, "kotak_holdings_orders_editor")
+        if _new_tags != _tagged:
+            from brokers.do_not_trade import save_do_not_trade
+
+            save_do_not_trade(_new_tags)
+            st.session_state.pop("kotak_preview", None)
+            st.info("Tags saved — rebuilding preview...")
+            _dialog_rerun()
+    else:
+        st.caption("No holdings or target symbols to show.")
+    _missing_tags = sorted(_tagged - set(_all_holdings) - set(preview["target"]))
+    if _missing_tags:
+        st.caption(f"Do-not-trade (not held / not in target): {', '.join(_missing_tags)}")
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric("Holdings base", f"{_ccy} {_holdings_value:,.0f}")
+    _m2.metric("Sell proceeds", f"{_ccy} {sell_v:,.0f}")
+    _m3.metric("Buy cost", f"{_ccy} {buy_v:,.0f}")
+    _m4.metric("Net after trades", f"{_ccy} {_net:,.0f}")
+    st.caption(f"Unrealised P&L in the base: {_ccy} {_unrealised_pnl:,.0f} · "
+               f"target as of {preview['asof'].date()} · cash ignored.")
     if _net > 0:
         st.caption(f"Buys exceed sell proceeds by {_ccy} {_net:,.0f} vs the holdings base "
                    "(e.g. unpriced exits sold at market, or price moves) — this preview does not use cash to cover it.")
     if len(orders):
-        st.divider()
-        st.markdown("**Orders (sells first, then buys)**")
-        st.dataframe(
-            orders.style.format({
-                "est_price": f"{_ccy} {{:,.2f}}",
-                "est_value": f"{_ccy} {{:,.0f}}",
-                "weightage_pct": "{:.2f}%",
-                "qty": "{:,}",
-            }),
-            hide_index=True, width="stretch", height=340,
-        )
         st.download_button("Download order list (CSV)",
                            orders.to_csv(index=False).encode("utf-8"),
                            file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
@@ -499,7 +578,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital):
 
 
 @st.dialog("Place orders — Wealthsimple", width="large", on_dismiss=_clear_kotak_dialog_flag)
-def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
+def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital, rank_info=None):
     """Connect-to-Wealthsimple + preview + execute flow (Canada universes).
 
     Mirror of the Kotak Neo dialog for TSX/CADR trading: credentials are
@@ -736,62 +815,45 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
     if preview is None:
         st.caption("Building preview vs your live Wealthsimple holdings...")
         return
+    # --- ONE table: live holdings -> target -> exact orders to queue ----------
     _all_holdings = preview.get("excluded_holdings") or {}
     _tagged = set(preview.get("excluded") or [])
-    if _all_holdings:
-        st.divider()
-        st.markdown("**Your holdings — tag “do not trade” to exclude a name from all future previews**")
-        _rows = [{"Symbol": _s, "Qty": _all_holdings[_s].qty, "Do not trade": _s in _tagged}
-                 for _s in sorted(_all_holdings)]
-        _edited = st.data_editor(
-            pd.DataFrame(_rows), key="ws_donottrade_editor", hide_index=True,
-            width="stretch", height=min(220, 60 + 32 * len(_rows)),
-            column_config={
-                "Symbol": st.column_config.TextColumn(disabled=True),
-                "Qty": st.column_config.NumberColumn(disabled=True),
-                "Do not trade": st.column_config.CheckboxColumn(default=False),
-            },
-        )
-        _new_tags = {str(r["Symbol"]).strip().upper() for _, r in _edited.iterrows() if bool(r["Do not trade"])}
-        if _new_tags != _tagged:
-            from brokers.do_not_trade import save_do_not_trade
-            save_do_not_trade(_new_tags)
-            st.session_state.pop("ws_preview", None)
-            st.info("Tags saved — rebuilding preview...")
-            _ws_rerun()
-    elif _tagged:
-        st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
     orders = preview["orders"]
     buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
     sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
     _net = buy_v - sell_v
     _holdings_value = float(preview.get("holdings_value") or 0.0)
     _unrealised_pnl = float(preview.get("unrealised_pnl") or 0.0)
-    _summary = pd.DataFrame([
-        {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy_ws})": f"{_holdings_value:,.0f}"},
-        {"Item": "…of which unrealised P&L vs avg cost (realises on sell)", f"Amount ({_ccy_ws})": f"{_unrealised_pnl:,.0f}"},
-        {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy_ws})": f"{sell_v:,.0f}"},
-        {"Item": "Buy orders (est. cost)", f"Amount ({_ccy_ws})": f"{buy_v:,.0f}"},
-        {"Item": "Net (buys − sells)", f"Amount ({_ccy_ws})": f"{_net:,.0f}"},
-        {"Item": "Est. holdings value after execution", f"Amount ({_ccy_ws})": f"{_holdings_value + _net:,.0f}"},
-    ])
-    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on trador holdings value {_ccy_ws} {_holdings_value:,.0f} (cash ignored)")
-    st.dataframe(_summary, hide_index=True, width="stretch")
+    st.divider()
+    st.markdown("**Current holdings → target portfolio — orders ready to queue**")
+    st.caption("Tick “Do not trade” on any row to exclude it from the diff and all future "
+               "previews. Target qty comes from the same sizing that produced the orders.")
+    _view = holdings_to_orders_view(
+        _all_holdings, _tagged, preview["target"], orders, rank_info or {}, _ccy_ws)
+    if len(_view):
+        _new_tags = render_holdings_orders_table(_view, "ws_holdings_orders_editor")
+        if _new_tags != _tagged:
+            from brokers.do_not_trade import save_do_not_trade
+            save_do_not_trade(_new_tags)
+            st.session_state.pop("ws_preview", None)
+            st.info("Tags saved — rebuilding preview...")
+            _ws_rerun()
+    else:
+        st.caption("No holdings or target symbols to show.")
+    _missing_tags = sorted(_tagged - set(_all_holdings) - set(preview["target"]))
+    if _missing_tags:
+        st.caption(f"Do-not-trade (not held / not in target): {', '.join(_missing_tags)}")
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric("Holdings base", f"{_ccy_ws} {_holdings_value:,.0f}")
+    _m2.metric("Sell proceeds", f"{_ccy_ws} {sell_v:,.0f}")
+    _m3.metric("Buy cost", f"{_ccy_ws} {buy_v:,.0f}")
+    _m4.metric("Net after trades", f"{_ccy_ws} {_net:,.0f}")
+    st.caption(f"Unrealised P&L in the base: {_ccy_ws} {_unrealised_pnl:,.0f} · "
+               f"target as of {preview['asof'].date()} · cash ignored.")
     if _net > 0:
         st.caption(f"Buys exceed sell proceeds by {_ccy_ws} {_net:,.0f} vs the holdings base "
                    "(e.g. unpriced exits sold at market, or price moves) — execution does not use cash to cover it.")
     if len(orders):
-        st.divider()
-        st.markdown("**Orders (sells first, then buys)**")
-        st.dataframe(
-            orders.style.format({
-                "est_price": f"{_ccy_ws} {{:,.2f}}",
-                "est_value": f"{_ccy_ws} {{:,.0f}}",
-                "weightage_pct": "{:.2f}%",
-                "qty": "{:,}",
-            }),
-            hide_index=True, width="stretch", height=340,
-        )
         st.download_button("Download order list (CSV)",
                            orders.to_csv(index=False).encode("utf-8"),
                            file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
@@ -846,7 +908,7 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital):
 
 
 @st.dialog("Place orders — SnapTrade (Wealthsimple)", width="large", on_dismiss=_clear_kotak_dialog_flag)
-def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital):
+def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=None):
     """Connect Wealthsimple via SnapTrade + preview + execute (Canada).
 
     Two auth modes: Personal API Key (your own SnapTrade clientId +
@@ -1087,62 +1149,45 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital):
     if preview is None:
         st.caption("Building preview vs your live Wealthsimple holdings (via SnapTrade)...")
         return
+    # --- ONE table: live holdings -> target -> exact orders to queue ----------
     _all_holdings = preview.get("excluded_holdings") or {}
     _tagged = set(preview.get("excluded") or [])
-    if _all_holdings:
-        st.divider()
-        st.markdown("**Your holdings — tag “do not trade” to exclude a name from all future previews**")
-        _rows = [{"Symbol": _s, "Qty": _all_holdings[_s].qty, "Do not trade": _s in _tagged}
-                 for _s in sorted(_all_holdings)]
-        _edited = st.data_editor(
-            pd.DataFrame(_rows), key="snap_donottrade_editor", hide_index=True,
-            width="stretch", height=min(220, 60 + 32 * len(_rows)),
-            column_config={
-                "Symbol": st.column_config.TextColumn(disabled=True),
-                "Qty": st.column_config.NumberColumn(disabled=True),
-                "Do not trade": st.column_config.CheckboxColumn(default=False),
-            },
-        )
-        _new_tags = {str(r["Symbol"]).strip().upper() for _, r in _edited.iterrows() if bool(r["Do not trade"])}
-        if _new_tags != _tagged:
-            from brokers.do_not_trade import save_do_not_trade
-            save_do_not_trade(_new_tags)
-            st.session_state.pop("snap_preview", None)
-            st.info("Tags saved — rebuilding preview...")
-            _snap_rerun()
-    elif _tagged:
-        st.caption(f"Do-not-trade (excluded from orders): {', '.join(sorted(_tagged))}")
     orders = preview["orders"]
     buy_v = float(orders.loc[orders["side"] == "BUY", "est_value"].sum()) if len(orders) else 0.0
     sell_v = float(orders.loc[orders["side"] == "SELL", "est_value"].sum()) if len(orders) else 0.0
     _net = buy_v - sell_v
     _holdings_value = float(preview.get("holdings_value") or 0.0)
     _unrealised_pnl = float(preview.get("unrealised_pnl") or 0.0)
-    _summary = pd.DataFrame([
-        {"Item": "Trador holdings value — capital base (excl. do-not-trade)", f"Amount ({_ccy_st})": f"{_holdings_value:,.0f}"},
-        {"Item": "…of which unrealised P&L vs avg cost (realises on sell)", f"Amount ({_ccy_st})": f"{_unrealised_pnl:,.0f}"},
-        {"Item": "Sell orders (est. proceeds)", f"Amount ({_ccy_st})": f"{sell_v:,.0f}"},
-        {"Item": "Buy orders (est. cost)", f"Amount ({_ccy_st})": f"{buy_v:,.0f}"},
-        {"Item": "Net (buys − sells)", f"Amount ({_ccy_st})": f"{_net:,.0f}"},
-        {"Item": "Est. holdings value after execution", f"Amount ({_ccy_st})": f"{_holdings_value + _net:,.0f}"},
-    ])
-    st.markdown(f"**{len(orders)} orders** · target as of {preview['asof'].date()} · sized on trador holdings value {_ccy_st} {_holdings_value:,.0f} (cash ignored)")
-    st.dataframe(_summary, hide_index=True, width="stretch")
+    st.divider()
+    st.markdown("**Current holdings → target portfolio — orders ready to queue**")
+    st.caption("Tick “Do not trade” on any row to exclude it from the diff and all future "
+               "previews. Target qty comes from the same sizing that produced the orders.")
+    _view = holdings_to_orders_view(
+        _all_holdings, _tagged, preview["target"], orders, rank_info or {}, _ccy_st)
+    if len(_view):
+        _new_tags = render_holdings_orders_table(_view, "snap_holdings_orders_editor")
+        if _new_tags != _tagged:
+            from brokers.do_not_trade import save_do_not_trade
+            save_do_not_trade(_new_tags)
+            st.session_state.pop("snap_preview", None)
+            st.info("Tags saved — rebuilding preview...")
+            _snap_rerun()
+    else:
+        st.caption("No holdings or target symbols to show.")
+    _missing_tags = sorted(_tagged - set(_all_holdings) - set(preview["target"]))
+    if _missing_tags:
+        st.caption(f"Do-not-trade (not held / not in target): {', '.join(_missing_tags)}")
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric("Holdings base", f"{_ccy_st} {_holdings_value:,.0f}")
+    _m2.metric("Sell proceeds", f"{_ccy_st} {sell_v:,.0f}")
+    _m3.metric("Buy cost", f"{_ccy_st} {buy_v:,.0f}")
+    _m4.metric("Net after trades", f"{_ccy_st} {_net:,.0f}")
+    st.caption(f"Unrealised P&L in the base: {_ccy_st} {_unrealised_pnl:,.0f} · "
+               f"target as of {preview['asof'].date()} · cash ignored.")
     if _net > 0:
         st.caption(f"Buys exceed sell proceeds by {_ccy_st} {_net:,.0f} vs the holdings base "
                    "(e.g. unpriced exits sold at market, or price moves) — execution does not use cash to cover it.")
     if len(orders):
-        st.divider()
-        st.markdown("**Orders (sells first, then buys)**")
-        st.dataframe(
-            orders.style.format({
-                "est_price": f"{_ccy_st} {{:,.2f}}",
-                "est_value": f"{_ccy_st} {{:,.0f}}",
-                "weightage_pct": "{:.2f}%",
-                "qty": "{:,}",
-            }),
-            hide_index=True, width="stretch", height=340,
-        )
         st.download_button("Download order list (CSV)",
                            orders.to_csv(index=False).encode("utf-8"),
                            file_name=f"order_list_{preview['asof'].date()}.csv", mime="text/csv")
@@ -2202,6 +2247,12 @@ else:
     # the actual last trading day the prices printed on (see build_trade_log).
     today_ts = pd.Timestamp.today().normalize()
     complete_holdings = [(d, h) for d, h in holdings_history if d <= today_ts] or holdings_history
+    # Rank/zone annotations for the Current holdings table and the order
+    # preview. Zero extra ranking work: this is the Series run_backtest
+    # already computed at the last rebalance.
+    rank_info = rank_annotations(
+        rankings_history, n_stocks, use_exit_band, exit_band_pct)
+    last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
     trade_trading_dates = (
         daily_close.index if daily_close is not None
         else cached_load_daily_prices(price_col, stocks_dir)[0].index
@@ -2271,133 +2322,6 @@ else:
             if not tax_by_year.empty:
                 st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format(f"{_ccy} {{:,.0f}}"), height=200)
 
-    # --- Momentum ranking (reused from the backtest, NOT recomputed) ----------
-    # run_backtest above already calls compute_momentum_ranking at every
-    # completed rebalance. It returns those exact Series via rankings_history,
-    # so this section just displays one -- zero extra ranking computations.
-    # The separate Ranker page is gone; this is its only UI now.
-    last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
-    holdings_by_date = dict(complete_holdings)
-    with st.expander("📊 Momentum ranking (from this backtest — no extra ranking run)", expanded=False):
-        if not rankings_history:
-            st.caption("No completed rebalance produced a ranking with these parameters yet.")
-        else:
-            rank_options = [f"Latest — {rankings_history[-1][0].date()}"]
-            rank_options += [f"{d.date()}" for d, _ in reversed(rankings_history[:-1])]
-            rank_choice = st.selectbox(
-                "Ranking as of completed rebalance", rank_options, index=0,
-                help="These are the EXACT rebalance dates already computed by the backtest above. "
-                     "Choosing an older date does not rerun the ranking.",
-            )
-            _ridx = 0 if rank_choice.startswith("Latest") else rank_options.index(rank_choice)
-            if _ridx == 0:
-                rank_asof, ranked = rankings_history[-1]
-            else:
-                rank_asof, ranked = rankings_history[len(rankings_history) - 1 - _ridx]
-
-            score_col = "RiskAdjustedScore" if use_risk_adjusted else "TrailingReturn"
-            rank_table = ranked.to_frame(score_col).reset_index()
-            rank_table.columns = ["Symbol", score_col]
-            rank_table.insert(0, "Rank", range(1, len(rank_table) + 1))
-
-            # Company/industry lookup: Indian universes use the Nifty 500 list;
-            # US/Canada universe files carry their own names/sectors.
-            universe_df = cached_load_current_universe()
-            name_by_symbol = dict(zip(universe_df["Symbol"], universe_df["Company Name"]))
-            industry_by_symbol = (
-                dict(zip(universe_df["Symbol"], universe_df["Industry"]))
-                if "Industry" in universe_df.columns else {}
-            )
-            if is_non_india:
-                ranking_df = cached_load_universe_df(universe_label)
-                if "Company Name" in ranking_df.columns:
-                    name_by_symbol = dict(zip(ranking_df["Symbol"], ranking_df["Company Name"]))
-                sector_col = next((c for c in ranking_df.columns if "Sector" in c), None)
-                if sector_col is not None:
-                    industry_by_symbol = dict(zip(ranking_df["Symbol"], ranking_df[sector_col]))
-
-            rank_table["CompanyName"] = rank_table["Symbol"].map(name_by_symbol).fillna("-")
-            rank_table["Industry"] = rank_table["Symbol"].map(industry_by_symbol).fillna("-")
-            rank_table["LastPrice"] = rank_table["Symbol"].map(monthly_prices.loc[rank_asof])
-            _last_price_col = f"LastPrice ({_ccy})"
-            rank_table = rank_table.rename(columns={"LastPrice": _last_price_col})
-            volatility = compute_trailing_volatility(
-                monthly_prices, rank_asof, lookback_months, skip_months
-            )
-            rank_table["Volatility"] = (
-                rank_table["Symbol"].map(volatility) if volatility is not None else None
-            )
-
-            top_n = n_stocks
-            exit_rank = (
-                max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
-                if use_exit_band and exit_band_pct > 0 else n_stocks
-            )
-            # Highlight the holdings produced AT THIS rebalance, not always the
-            # latest ones -- otherwise an older ranking date silently mixes in
-            # today's portfolio.
-            held = set(holdings_by_date.get(rank_asof, last_holdings))
-            rank_table["In portfolio"] = rank_table["Symbol"].apply(
-                lambda s: "Yes" if s in held else ""
-            )
-
-            def zone(r: int) -> str:
-                if r <= top_n:
-                    return "Buy zone"
-                if r <= exit_rank:
-                    return "Hold zone"
-                return "Out"
-
-            rank_table["Zone"] = rank_table["Rank"].apply(zone)
-            n_buy = int((rank_table["Zone"] == "Buy zone").sum())
-            n_hold = int((rank_table["Zone"] == "Hold zone").sum())
-            hold_label = (
-                f"**{n_hold}** in hold zone (rank {top_n + 1}–{exit_rank})"
-                if exit_rank > top_n else "no separate hold zone"
-            )
-            st.markdown(
-                f"**{n_buy}** in buy zone (rank 1–{top_n})  |  "
-                f"{hold_label}  |  "
-                f"**{len(rank_table)}** ranked  |  "
-                f"**{len(held)}** held at this rebalance"
-            )
-
-            def highlight_rank(row: pd.Series) -> list:
-                # Held but outside the exit zone is the most actionable case.
-                if row["Symbol"] in held and row["Rank"] > exit_rank:
-                    return ["background-color: rgba(220, 53, 69, 0.25)"] * len(row)
-                if row["Rank"] <= top_n:
-                    return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
-                if row["Rank"] <= exit_rank:
-                    return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
-                return [""] * len(row)
-
-            st.dataframe(
-                rank_table[[
-                    "Rank", "Symbol", "CompanyName", "Industry", score_col,
-                    "Volatility", _last_price_col, "Zone", "In portfolio",
-                ]]
-                .style.apply(highlight_rank, axis=1)
-                .format({
-                    score_col: "{:.2f}" if use_risk_adjusted else "{:.2%}",
-                    "Volatility": "{:.2%}",
-                    _last_price_col: "{:.2f}",
-                }),
-                hide_index=True, height=500, width="stretch",
-            )
-            st.download_button(
-                "Download this ranking as CSV",
-                rank_table.to_csv(index=False).encode("utf-8"),
-                file_name=f"{UNIVERSES.get(universe_label, universe_label)}_ranking_{rank_asof.date()}.csv",
-                mime="text/csv",
-            )
-            st.caption(
-                "This ranking is the exact Series computed inside the backtest at the selected "
-                "completed rebalance — no second compute_momentum_ranking call. Buy/hold zones "
-                "use this page's n_stocks and custom-exit setting; red rows are stocks held at "
-                "that rebalance that have fallen outside the exit zone."
-            )
-
     col_a, col_b = st.columns([1, 1])
     with col_a:
         st.subheader("Current holdings")
@@ -2405,8 +2329,8 @@ else:
             # Same completed-rebalance set as the All Trades log above (defined
             # there): holdings after the last completed rebalance, dated by the
             # actual last trading day of that period -- not the future-dated
-            # in-progress period's intended holdings. last_date/last_holdings
-            # were resolved once above, before the ranking expander.
+            # in-progress period's intended holdings. This IS the target set
+            # passed to the order dialog below.
             _past = trade_trading_dates[trade_trading_dates <= last_date]
             actual_last = _past.max() if len(_past) else last_date
             if last_holdings == ["GOLD"]:
@@ -2421,8 +2345,18 @@ else:
                 _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
                          f"week ending {last_date.date()} {last_date.day_name()})"
                          if is_weekly else f"As of {actual_last.date()}")
-                st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance)")
-                st.dataframe(pd.DataFrame({"Symbol": last_holdings}), hide_index=True, height=300)
+                st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
+                           "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
+                           "own last rebalance ranking (no extra ranking run).")
+                _hold_rows = []
+                for _s in last_holdings:
+                    _r = rank_info.get(_s, {})
+                    _hold_rows.append({
+                        "Symbol": _s,
+                        "Rank": _r.get("rank", ""),
+                        "Zone": _r.get("zone", ""),
+                    })
+                st.dataframe(pd.DataFrame(_hold_rows), hide_index=True, height=300)
                 # --- Place orders: Kotak Neo (India) / Wealthsimple (Canada) ---
                 _is_ca_broker = is_ca_universe(universe_label)
                 _broker_label = "SnapTrade" if _is_ca_broker else "Kotak Neo"
@@ -2444,12 +2378,12 @@ else:
                     if _is_ca_broker:
                         _snaptrade_orders_dialog(
                             target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital,
+                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
                         )
                     else:
                         _kotak_orders_dialog(
                             target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital,
+                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
                         )
                 elif (st.session_state.get("show_kotak_dialog")
                       and st.session_state.get("kotak_dialog_rerun_token")):
@@ -2459,12 +2393,12 @@ else:
                     if _is_ca_broker:
                         _snaptrade_orders_dialog(
                             target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital,
+                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
                         )
                     else:
                         _kotak_orders_dialog(
                             target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital,
+                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
                         )
                 elif st.session_state.get("show_kotak_dialog"):
                     # External rerun (index/universe change, page reload,

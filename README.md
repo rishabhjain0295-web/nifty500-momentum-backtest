@@ -81,9 +81,10 @@ doesn't reliably support plain synchronous psycopg2 connections).
 
 The Universe selector on the Backtest and SIP Simulator pages also offers the
 two US counterparts to this app's two headline Indian universes, paired by size, plus the
-Canadian broad-market equivalent of the S&P 500. The momentum ranking is now under
-**All trades → 📊 Momentum ranking** on the Backtest page (no separate ranker page); it
-reuses the rankings computed by the backtest itself, so it doesn't rerun the ranking.
+Canadian broad-market equivalent of the S&P 500. There is no separate ranker page or
+ranking table: the backtest's own last-rebalance ranking annotates **Current holdings**
+and the **Place orders** preview with rank/zone, and that preview shows live holdings →
+target quantities → exact orders in one table. No ranking is recomputed.
 
 | Universe           | Matched to   | Benchmark shown        | Constituents (`data/universes/`) | Prices (`data/…`)   |
 |--------------------|--------------|------------------------|----------------------------------|---------------------|
