@@ -108,7 +108,7 @@ def fmt_ratio(x: float) -> str:
     return "-" if pd.isna(x) else f"{x:.2f}"
 
 
-def rank_annotations(rankings_history, n_stocks: int, exit_rank: int) -> dict[str, dict[str, object]]:
+def rank_annotations(rankings_history, n_stocks: int, hold_rank: int) -> dict[str, dict[str, object]]:
     """Rank + zone from the ranking the backtest ALREADY computed.
 
     No compute_momentum_ranking call here: rankings_history comes straight
@@ -120,7 +120,7 @@ def rank_annotations(rankings_history, n_stocks: int, exit_rank: int) -> dict[st
         return {}
     out: dict[str, dict[str, object]] = {}
     for pos, sym in enumerate(rankings_history[-1][1].index, start=1):
-        zone = "BUY" if pos <= n_stocks else "HOLD" if pos <= exit_rank else "OUT"
+        zone = "BUY" if pos <= n_stocks else "HOLD" if pos <= hold_rank else "SELL"
         out[str(sym)] = {"rank": pos, "zone": zone}
     return out
 
@@ -2249,7 +2249,12 @@ else:
     exit_rank = n_stocks
     if use_exit_band and exit_band_pct > 0:
         exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
-    rank_info = rank_annotations(rankings_history, n_stocks, exit_rank)
+    # Display buffer: ranks 11-20 are HOLD (switch-in candidates for the top
+    # 10), beyond that SELL. If the strategy's custom exit band is wider than
+    # 2x N, extend the hold zone to match it instead of disagreeing with the
+    # backtest.
+    zone_hold_rank = max(2 * n_stocks, exit_rank)
+    rank_info = rank_annotations(rankings_history, n_stocks, zone_hold_rank)
     last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
     trade_trading_dates = (
         daily_close.index if daily_close is not None
@@ -2278,19 +2283,19 @@ else:
             f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
             f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
         )
-        # Latest entry first, then oldest. Open positions only break ties on
-        # the same date (so the table reads strictly newest -> oldest instead
-        # of jumping back to recent dates after the open-position block).
+        # Open positions first (newest entry first within the group), then
+        # closed trades newest -> oldest. This is the grouping requested for
+        # reviewing what to replace before looking at historical exits.
         display_log = (
             trade_log.assign(_is_open=trade_log["status"] == "open")
-            .sort_values(["entry_date", "_is_open", "symbol"],
+            .sort_values(["_is_open", "entry_date", "symbol"],
                          ascending=[False, False, True])
             .drop(columns="_is_open")
         )
         # Rank columns come from the rankings run_backtest already computed:
         # Entry/Exit rank at that rebalance, Current rank/zone from the last
-        # one. Same highlighting as the old ranker table (green BUY, amber
-        # HOLD, red if still held but outside the exit zone).
+        # one. Green BUY (top N), amber HOLD (next N, switch-in candidates),
+        # red SELL when still held but outside that hold buffer.
         entry_ranks, exit_ranks = [], []
         for _sym, _entry, _exit in zip(display_log["symbol"], display_log["entry_date"],
                                        display_log["exit_date"]):
@@ -2314,18 +2319,19 @@ else:
             if pd.isna(rank):
                 return [""] * len(row)
             r = int(rank)
-            if row["In portfolio"] == "Yes" and r > exit_rank:
+            if row["In portfolio"] == "Yes" and r > zone_hold_rank:
                 return ["background-color: rgba(220, 53, 69, 0.25)"] * len(row)
             if r <= n_stocks:
                 return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
-            if r <= exit_rank:
+            if r <= zone_hold_rank:
                 return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
             return [""] * len(row)
 
         st.caption(
-            "Entry/Exit rank are from the ranking computed at that rebalance; Current rank/zone "
-            "from the last one (no extra ranking run). Green = buy zone, amber = hold zone, "
-            "red = still held but outside the exit zone."
+            f"Entry/Exit rank are from the ranking computed at that rebalance; Current rank/zone "
+            f"from the last one (no extra ranking run). Green = BUY (1–{n_stocks}), "
+            f"amber = HOLD ({n_stocks + 1}–{zone_hold_rank}, switch-in candidates), "
+            f"red = still held but ranked outside {zone_hold_rank} (SELL)."
         )
         st.dataframe(
             display_log.style.format({

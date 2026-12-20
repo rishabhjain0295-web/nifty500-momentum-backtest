@@ -85,7 +85,9 @@ Canadian broad-market equivalent of the S&P 500. There is no separate ranker pag
 ranking table: the backtest's own last-rebalance ranking annotates **Current holdings**
 and the **Place orders** preview with rank/zone, and that preview shows live holdings →
 target quantities → exact orders in one table. **All trades** also carries Entry/Exit rank
-and Current rank/zone with the same green/amber/red zone highlights. No ranking is recomputed.
+and Current rank/zone, with open positions first, then closed newest → oldest, and the
+same highlights: green **BUY** (top N), amber **HOLD** (ranks N+1–2N, switch-in candidates),
+red **SELL** for a held name ranked outside the hold buffer. No ranking is recomputed.
 
 | Universe           | Matched to   | Benchmark shown        | Constituents (`data/universes/`) | Prices (`data/…`)   |
 |--------------------|--------------|------------------------|----------------------------------|---------------------|
