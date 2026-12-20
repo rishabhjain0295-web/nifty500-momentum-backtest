@@ -1,8 +1,8 @@
 """
 Weekly data refresh, run on a schedule (see the "schedule" cloud-agent
-routine set up alongside this script) so the Stock Ranker page's live
-ranking -- and every other page's most recent month/week -- doesn't go
-stale between sessions.
+routine set up alongside this script) so the Backtest page's live ranking
+-- and every other page's most recent month/week -- doesn't go stale
+between sessions.
 
 Does five things (each covering ALL THREE markets -- India in data/stocks/,
 the US S&P 500 / NASDAQ-100 in data/us_stocks/, Canada's S&P/TSX Composite
@@ -56,7 +56,7 @@ in data/ca_stocks/, see scripts/download_us_data.py / download_ca_data.py):
      every page's results to whatever the stale benchmark still covered.
 
 Does NOT touch data/hourly/, data/15min/, or data/etfs/ -- out of scope
-for this specific request (Stock Ranker only uses data/stocks + the
+for this specific request (the live ranking uses data/stocks + the
 universe lists), and those have their own separate, shorter-window
 refresh cadences that would need their own script if ever needed.
 

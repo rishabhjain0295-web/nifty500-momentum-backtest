@@ -152,21 +152,18 @@ def cached_load_ema_rs_data(equity_leg: str, price_col: str) -> tuple[pd.Series,
 
 
 # --- Shared Universe selection across pages ---------------------------------
-# The Backtest, Stock Ranker and SIP pages share ONE logical selection,
-# stored as a plain (non-widget) session_state value "universe_select".
-# A single widget key shared across pages does NOT work reliably here:
-# Streamlit resets a keyed widget to its `index` default when first
-# instantiated on a new page if the widget's parameters differ there
-# (the Ranker's options include an extra "All ~970 symbols" entry) --
-# verified live: select S&P 500 on Backtest, navigate to Ranker, and the
-# shared-key selectbox came back as Nifty 500. So instead each page has
-# its OWN widget key, synced FROM the shared value before instantiation
-# (sync_universe_widget) and writing BACK via on_change
-# (_save_universe_choice) whenever the user changes it.
+# The Backtest, SIP, Swing and Broker Holdings pages share ONE logical
+# selection, stored as a plain (non-widget) session_state value
+# "universe_select". A single widget key shared across pages does NOT work
+# reliably here: Streamlit resets a keyed widget to its `index` default when
+# first instantiated on a new page if that page's options differ (the old
+# Ranker page used to offer an extra "All ~970 symbols" entry, which made a
+# shared key come back as Nifty 500). So each page has its OWN widget key,
+# synced FROM the shared value before instantiation (sync_universe_widget)
+# and writing BACK via on_change (_save_universe_choice) on every change.
 def sync_universe_widget(page_key: str, options) -> str:
     """Set this page's Universe widget state from the shared selection
-    (resetting the shared value to Nifty 500 if this page's options don't
-    contain it, e.g. the Ranker's "All ~970 symbols" on the Backtest page).
+    (resetting to Nifty 500 if this page's options don't contain it).
     Must be called BEFORE the selectbox is instantiated in this run."""
     shared = st.session_state.get("universe_select", "Nifty 500")
     if shared not in options:
@@ -182,14 +179,11 @@ def _save_universe_choice(page_key: str) -> None:
     st.session_state["universe_select"] = st.session_state[page_key]
 
 
-# --- Shared rebalancing-frequency selection (Backtest <-> Stock Ranker) ------
-# Same pattern as the universe sync above: per-page widget keys synced from a
-# shared selection, so the Ranker's as-of period grid (Weekly Fridays vs
-# Monthly month-ends) matches the Backtest page's instead of silently
-# defaulting back to Monthly (e.g. Ranker stuck at 2026-11-30 while the app
-# is in Weekly mode). Stored per universe so Canada 500 can default to
-# Weekly while the Indian universes keep Monthly, and a user's explicit
-# choice for one universe doesn't leak into another.
+# --- Rebalancing-frequency selection (per universe) --------------------------
+# Stored per universe so Canada 500 can default to Weekly while the Indian
+# universes keep Monthly, and a user's explicit choice for one universe
+# doesn't leak into another. The ranking table in the Backtest page's All
+# trades section reads the same value.
 DEFAULT_FREQ_BY_UNIVERSE = {"Canada 500": "Weekly"}
 
 
@@ -281,16 +275,13 @@ def _save_min_price_choice(page_key: str, universe_label: str) -> None:
     st.session_state["min_price_by_universe"] = shared_map
 
 
-# --- Shared filter widgets (Backtest <-> Stock Ranker) -----------------------
+# --- Shared filter widgets ---------------------------------------------------
 # Ranking filters (lookback/skip per frequency, ranking method, volatility /
-# sanity / 52-week / debt screens + thresholds, price field) are ONE logical
-# selection shared by the Backtest and Stock Ranker pages, stored as plain
-# session_state values under "flt_shared_<name>". A single shared widget KEY
-# does not survive the page switch when the two pages' widget parameters
-# differ at all (help text etc. -- verified live: volatility filter set on
-# Backtest came back OFF on the Ranker), so each page uses its OWN widget key
-# synced FROM the shared value before instantiation (sync_shared_widget) and
-# writing BACK via on_change (_save_shared_choice) -- the universe pattern.
+# sanity / 52-week / debt screens + thresholds, price field) live under
+# "flt_shared_<name>" in session_state. This pattern originally synced a
+# separate ranker page; the ranking is now just a section of the Backtest
+# page, but it still seeds defaults and keeps widget state stable across
+# reruns/universe changes.
 def sync_shared_widget(page_key: str, shared_key: str, default):
     """Set this page's widget state from the shared filter value (seeding
     the shared value with `default` on first use). Call BEFORE the widget

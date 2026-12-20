@@ -39,6 +39,7 @@ from backtest_engine import (
     benchmark_file_for_universe,
     benchmark_label_for_universe,
     build_trade_log,
+    compute_trailing_volatility,
     load_wide_daily_field,
     drop_incomplete_periods,
     ensure_mutual_fund_data,
@@ -73,6 +74,8 @@ from streamlit_cache import (
     cached_load_membership,
     cached_load_mutual_fund_nav,
     cached_load_prices,
+    cached_load_current_universe,
+    cached_load_universe_df,
     cached_load_universe_symbols,
     sync_freq_widget,
     sync_min_price_widget,
@@ -84,8 +87,8 @@ from tax_cost_engine import CostParams, TaxParams, simulate_costs_and_taxes
 
 # Header/tab title reflect the selected universe (session_state is updated by
 # the Universe selectbox below -- keyed "universe_select", SHARED across the
-# Backtest / Stock Ranker / SIP pages so the last-selected universe carries
-# over when navigating -- so on the rerun that a universe change triggers,
+# Backtest / SIP / Swing / Broker Holdings pages so the last-selected universe
+# carries over when navigating -- so on the rerun that a universe change triggers,
 # this reads the new selection; first load defaults to Nifty 500).
 _universe_for_title = st.session_state.get("universe_select", "Nifty 500")
 if _universe_for_title not in UNIVERSES:
@@ -1520,7 +1523,7 @@ with st.sidebar:
                  "data are exempt (fail-open). Current snapshot applied across all "
                  "history, like the universe lists -- not point-in-time fundamentals. "
                  "Off by default in both Monthly and Weekly modes -- turn on to apply. "
-                 "Shared with the Stock Ranker page (same toggle state)."
+                 "The same toggle drives the ranking in the All trades section."
         )
         if use_debt_filter:
             sync_shared_widget("app_debt_metric", "flt_shared_debt_metric", "Debt / Equity")
@@ -1554,7 +1557,8 @@ with st.sidebar:
         f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,
         # Per-universe default: Rs 10 (NSE) / $1 (US & Canada) / $0 (CDRs,
         # fractional units -- see backtest_engine.default_min_price_for_universe).
-        # Shared with Stock Ranker per universe (sync_min_price_widget).
+        # Per-universe default (sync_min_price_widget); the ranking table in
+        # All trades uses this same value.
         value=default_min_price_for_universe(universe_label), step=5.0,
         key="app_min_price", on_change=_save_min_price_choice,
         args=("app_min_price", universe_label),
@@ -1818,7 +1822,7 @@ daily_close, daily_open = (
     cached_load_daily_prices(price_col, stocks_dir) if (use_52w_high_filter or use_stoploss or use_execution_lag) else (None, None)
 )
 
-strat_rets, holdings_history = run_backtest(
+strat_rets, holdings_history, rankings_history = run_backtest(
     monthly_prices, membership, lookback_months, skip_months, hold_months, n_stocks, min_price,
     use_exit_band, exit_band_pct,
     use_regime_filter, bench_px, gold_px, gold_entry_lookback, gold_exit_lookback,
@@ -1829,6 +1833,7 @@ strat_rets, holdings_history = run_backtest(
     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
     debt_ratio_series=debt_ratio_series,
     max_debt_ratio_pct=max_debt_ratio_pct,
+    return_rankings=True,
 )
 
 if use_stoploss or use_execution_lag:
@@ -2266,6 +2271,133 @@ else:
             if not tax_by_year.empty:
                 st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format(f"{_ccy} {{:,.0f}}"), height=200)
 
+    # --- Momentum ranking (reused from the backtest, NOT recomputed) ----------
+    # run_backtest above already calls compute_momentum_ranking at every
+    # completed rebalance. It returns those exact Series via rankings_history,
+    # so this section just displays one -- zero extra ranking computations.
+    # The separate Ranker page is gone; this is its only UI now.
+    last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
+    holdings_by_date = dict(complete_holdings)
+    with st.expander("📊 Momentum ranking (from this backtest — no extra ranking run)", expanded=False):
+        if not rankings_history:
+            st.caption("No completed rebalance produced a ranking with these parameters yet.")
+        else:
+            rank_options = [f"Latest — {rankings_history[-1][0].date()}"]
+            rank_options += [f"{d.date()}" for d, _ in reversed(rankings_history[:-1])]
+            rank_choice = st.selectbox(
+                "Ranking as of completed rebalance", rank_options, index=0,
+                help="These are the EXACT rebalance dates already computed by the backtest above. "
+                     "Choosing an older date does not rerun the ranking.",
+            )
+            _ridx = 0 if rank_choice.startswith("Latest") else rank_options.index(rank_choice)
+            if _ridx == 0:
+                rank_asof, ranked = rankings_history[-1]
+            else:
+                rank_asof, ranked = rankings_history[len(rankings_history) - 1 - _ridx]
+
+            score_col = "RiskAdjustedScore" if use_risk_adjusted else "TrailingReturn"
+            rank_table = ranked.to_frame(score_col).reset_index()
+            rank_table.columns = ["Symbol", score_col]
+            rank_table.insert(0, "Rank", range(1, len(rank_table) + 1))
+
+            # Company/industry lookup: Indian universes use the Nifty 500 list;
+            # US/Canada universe files carry their own names/sectors.
+            universe_df = cached_load_current_universe()
+            name_by_symbol = dict(zip(universe_df["Symbol"], universe_df["Company Name"]))
+            industry_by_symbol = (
+                dict(zip(universe_df["Symbol"], universe_df["Industry"]))
+                if "Industry" in universe_df.columns else {}
+            )
+            if is_non_india:
+                ranking_df = cached_load_universe_df(universe_label)
+                if "Company Name" in ranking_df.columns:
+                    name_by_symbol = dict(zip(ranking_df["Symbol"], ranking_df["Company Name"]))
+                sector_col = next((c for c in ranking_df.columns if "Sector" in c), None)
+                if sector_col is not None:
+                    industry_by_symbol = dict(zip(ranking_df["Symbol"], ranking_df[sector_col]))
+
+            rank_table["CompanyName"] = rank_table["Symbol"].map(name_by_symbol).fillna("-")
+            rank_table["Industry"] = rank_table["Symbol"].map(industry_by_symbol).fillna("-")
+            rank_table["LastPrice"] = rank_table["Symbol"].map(monthly_prices.loc[rank_asof])
+            _last_price_col = f"LastPrice ({_ccy})"
+            rank_table = rank_table.rename(columns={"LastPrice": _last_price_col})
+            volatility = compute_trailing_volatility(
+                monthly_prices, rank_asof, lookback_months, skip_months
+            )
+            rank_table["Volatility"] = (
+                rank_table["Symbol"].map(volatility) if volatility is not None else None
+            )
+
+            top_n = n_stocks
+            exit_rank = (
+                max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
+                if use_exit_band and exit_band_pct > 0 else n_stocks
+            )
+            # Highlight the holdings produced AT THIS rebalance, not always the
+            # latest ones -- otherwise an older ranking date silently mixes in
+            # today's portfolio.
+            held = set(holdings_by_date.get(rank_asof, last_holdings))
+            rank_table["In portfolio"] = rank_table["Symbol"].apply(
+                lambda s: "Yes" if s in held else ""
+            )
+
+            def zone(r: int) -> str:
+                if r <= top_n:
+                    return "Buy zone"
+                if r <= exit_rank:
+                    return "Hold zone"
+                return "Out"
+
+            rank_table["Zone"] = rank_table["Rank"].apply(zone)
+            n_buy = int((rank_table["Zone"] == "Buy zone").sum())
+            n_hold = int((rank_table["Zone"] == "Hold zone").sum())
+            hold_label = (
+                f"**{n_hold}** in hold zone (rank {top_n + 1}–{exit_rank})"
+                if exit_rank > top_n else "no separate hold zone"
+            )
+            st.markdown(
+                f"**{n_buy}** in buy zone (rank 1–{top_n})  |  "
+                f"{hold_label}  |  "
+                f"**{len(rank_table)}** ranked  |  "
+                f"**{len(held)}** held at this rebalance"
+            )
+
+            def highlight_rank(row: pd.Series) -> list:
+                # Held but outside the exit zone is the most actionable case.
+                if row["Symbol"] in held and row["Rank"] > exit_rank:
+                    return ["background-color: rgba(220, 53, 69, 0.25)"] * len(row)
+                if row["Rank"] <= top_n:
+                    return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
+                if row["Rank"] <= exit_rank:
+                    return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
+                return [""] * len(row)
+
+            st.dataframe(
+                rank_table[[
+                    "Rank", "Symbol", "CompanyName", "Industry", score_col,
+                    "Volatility", _last_price_col, "Zone", "In portfolio",
+                ]]
+                .style.apply(highlight_rank, axis=1)
+                .format({
+                    score_col: "{:.2f}" if use_risk_adjusted else "{:.2%}",
+                    "Volatility": "{:.2%}",
+                    _last_price_col: "{:.2f}",
+                }),
+                hide_index=True, height=500, width="stretch",
+            )
+            st.download_button(
+                "Download this ranking as CSV",
+                rank_table.to_csv(index=False).encode("utf-8"),
+                file_name=f"{UNIVERSES.get(universe_label, universe_label)}_ranking_{rank_asof.date()}.csv",
+                mime="text/csv",
+            )
+            st.caption(
+                "This ranking is the exact Series computed inside the backtest at the selected "
+                "completed rebalance — no second compute_momentum_ranking call. Buy/hold zones "
+                "use this page's n_stocks and custom-exit setting; red rows are stocks held at "
+                "that rebalance that have fallen outside the exit zone."
+            )
+
     col_a, col_b = st.columns([1, 1])
     with col_a:
         st.subheader("Current holdings")
@@ -2273,8 +2405,8 @@ else:
             # Same completed-rebalance set as the All Trades log above (defined
             # there): holdings after the last completed rebalance, dated by the
             # actual last trading day of that period -- not the future-dated
-            # in-progress period's intended holdings.
-            last_date, last_holdings = complete_holdings[-1]
+            # in-progress period's intended holdings. last_date/last_holdings
+            # were resolved once above, before the ranking expander.
             _past = trade_trading_dates[trade_trading_dates <= last_date]
             actual_last = _past.max() if len(_past) else last_date
             if last_holdings == ["GOLD"]:

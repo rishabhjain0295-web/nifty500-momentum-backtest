@@ -820,8 +820,8 @@ def load_mutual_fund_nav(name: str) -> pd.Series:
 def load_current_universe() -> pd.DataFrame:
     """The CURRENT Nifty 500 constituent list (Company Name, Symbol, ...),
     from data/nifty500_list.csv (see scripts/get_nifty500_list.py). Used by
-    the live stock ranker (pages/1_Stock_Ranker.py) to restrict rankings to
-    today's actual investable universe -- data/stocks/ has ~970 symbols
+    the live ranking section of app.py to restrict rankings to today's actual
+    investable universe -- data/stocks/ has ~970 symbols
     (970 = 500 current + historical/delisted names kept for backtesting;
     see build_membership_calendar.py), most of which aren't current
     constituents and shouldn't show up in a live ranking."""
@@ -1023,7 +1023,7 @@ def load_universe_df(name: str) -> pd.DataFrame:
     """Current constituent list for one of UNIVERSES, from
     data/universes/<key>.csv (NSE: scripts/get_nse_universes.py, US:
     scripts/get_us_universes.py -- the US files also carry Company Name /
-    sector columns, which the Stock Ranker uses for display)."""
+    sector columns, which the ranking section uses for display)."""
     key = UNIVERSES[name]
     f = ROOT / "data" / "universes" / f"{key}.csv"
     # keep_default_na=False is essential: "NA" is National Bank of Canada's
@@ -1135,8 +1135,8 @@ def compute_momentum_ranking(
     publish historical inclusion/exclusion logs for these the way it does
     for the (Nifty) 500. This is the single source of truth for the
     ranking formula, shared by run_backtest (historical simulation), the
-    live stock ranker (pages/1_Stock_Ranker.py, current snapshot), and
-    swing_engine.py's strategies.
+    live ranking section of app.py (current snapshot), and swing_engine.py's
+    strategies.
 
     max_volatility_pct, if given, additionally requires a stock's trailing
     ANNUALIZED volatility (see compute_trailing_volatility -- same window
@@ -1147,7 +1147,7 @@ def compute_momentum_ranking(
     zero/NaN volatility are excluded first to avoid an undefined ratio.
     Both are opt-in and back-compatible -- omitting them reproduces
     exactly today's absolute-return-only behavior, which is what every
-    caller other than app.py and the Stock Ranker still does.
+    caller other than app.py still does.
 
     max_trailing_return_pct, if given, excludes a stock whose RAW trailing
     return (before any risk-adjustment) exceeds this % -- a data-sanity
@@ -1289,8 +1289,16 @@ def run_backtest(
     max_drawdown_from_52w_high_pct: float | None = None,
     debt_ratio_series: pd.Series | None = None,
     max_debt_ratio_pct: float | None = None,
-) -> tuple[pd.Series, list[tuple[pd.Timestamp, list[str]]]]:
+    return_rankings: bool = False,
+) -> tuple[pd.Series, list[tuple[pd.Timestamp, list[str]]]] | tuple[
+        pd.Series, list[tuple[pd.Timestamp, list[str]]], list[tuple[pd.Timestamp, pd.Series]]]:
     """Returns (monthly portfolio returns, [(rebalance_date, holdings), ...]).
+
+    With ``return_rankings=True`` also returns
+    ``[(rebalance_date, ranked_series), ...]`` -- the exact rankings computed
+    inside this run, so the app can show the ranking table (and any past
+    rebalance's ranking) without calling ``compute_momentum_ranking`` a
+    second time.
 
     allowed_symbols, if given, is the "Universe" selector -- see
     compute_momentum_ranking's docstring (a CURRENT snapshot of some other
@@ -1352,6 +1360,7 @@ def run_backtest(
 
     portfolio_rets = pd.Series(index=dates, dtype=float)
     holdings_history: list[tuple[pd.Timestamp, list[str]]] = []
+    rankings_history: list[tuple[pd.Timestamp, pd.Series]] = []
     current_holdings: list[str] = []
     regime = "momentum"
     months_held = 0
@@ -1414,6 +1423,8 @@ def run_backtest(
         )
         if ranked is None or len(ranked) < n_stocks:
             continue
+        if return_rankings:
+            rankings_history.append((today, ranked))
 
         if use_exit_band and exit_band_pct > 0:
             exit_threshold_rank = n_stocks * (1 + exit_band_pct / 100.0)
@@ -1440,6 +1451,8 @@ def run_backtest(
                 for s in current_holdings
             }
 
+    if return_rankings:
+        return portfolio_rets.dropna(), holdings_history, rankings_history
     return portfolio_rets.dropna(), holdings_history
 
 

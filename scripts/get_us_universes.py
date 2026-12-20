@@ -16,7 +16,7 @@ non-Nifty-500 universe).
 
 Saves data/universes/sp500.csv and data/universes/nasdaq100.csv with a
 Symbol column (plus Company Name / Sector where Wikipedia gives them --
-load_universe_symbols only reads Symbol; the Stock Ranker uses the rest
+load_universe_symbols only reads Symbol; the ranking section uses the rest
 for display). Symbols are stored in YAHOO form: Wikipedia writes Berkshire
 Hathaway class B as "BRK.B", Yahoo Finance as "BRK-B" -- the '.' -> '-'
 normalisation below makes data/universes/*.csv symbols match

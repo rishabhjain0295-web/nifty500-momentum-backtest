@@ -79,9 +79,11 @@ doesn't reliably support plain synchronous psycopg2 connections).
 
 ## US & Canada universes: S&P 500 (≈ Nifty 500), NASDAQ-100 (≈ Nifty 100), Canada 500 (≈ S&P 500)
 
-The Universe selector on the Backtest page, Stock Ranker, and SIP Simulator also offers the
+The Universe selector on the Backtest and SIP Simulator pages also offers the
 two US counterparts to this app's two headline Indian universes, paired by size, plus the
-Canadian broad-market equivalent of the S&P 500:
+Canadian broad-market equivalent of the S&P 500. The momentum ranking is now under
+**All trades → 📊 Momentum ranking** on the Backtest page (no separate ranker page); it
+reuses the rankings computed by the backtest itself, so it doesn't rerun the ranking.
 
 | Universe           | Matched to   | Benchmark shown        | Constituents (`data/universes/`) | Prices (`data/…`)   |
 |--------------------|--------------|------------------------|----------------------------------|---------------------|
@@ -178,7 +180,7 @@ stock data, not real moves (e.g. `KANSAINER`, ~40x between May 2004 and June
 months its lookback window straddles the bad jump, producing a fabricated
 "exceptional" period. `compute_momentum_ranking`'s new `max_trailing_return_pct`
 parameter excludes a stock whose raw trailing return exceeds a threshold (the
-Backtest/Stock Ranker pages default this ON at 500%). This does NOT fully
+Backtest page defaults this ON at 500%). This does NOT fully
 flatten 2003/2005/2006 -- those were genuinely strong years for Indian equities
 (the benchmark itself returns +98%/+36%/+34% those years) -- it only removes
 individual stocks whose *reported* return is a data artifact rather than a real

@@ -71,7 +71,7 @@ st.caption(
 with st.sidebar:
     st.header("Universe")
     universe_options = list(UNIVERSES.keys())
-    # Shared selection with the Backtest/Ranker pages (see app.py).
+    # Shared selection with the Backtest page (see app.py).
     sync_universe_widget("sip_universe", universe_options)
     universe_label = st.selectbox(
         "Universe", universe_options, index=universe_options.index("Nifty 500"), key="sip_universe",
