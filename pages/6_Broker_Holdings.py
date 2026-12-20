@@ -14,7 +14,7 @@ import streamlit as st
 
 from backtest_engine import UNIVERSES, currency_for_universe, is_ca_universe, is_us_universe
 from brokers import get_broker
-from streamlit_cache import sync_universe_widget
+from streamlit_cache import _save_universe_choice, sync_universe_widget
 
 st.set_page_config(page_title="Broker Holdings", layout="wide")
 st.title("Broker Holdings")
@@ -31,6 +31,7 @@ with st.sidebar:
     sync_universe_widget("broker_universe", universe_options)
     universe_label = st.selectbox(
         "Universe", universe_options, index=universe_options.index("Nifty 500"), key="broker_universe",
+        on_change=_save_universe_choice, args=("broker_universe",),
         help="Decides which broker to connect: Indian universes use Kotak Neo, "
              "Canada 500 / US CDRs (CAD Hedged) use SnapTrade to Wealthsimple.",
     )
