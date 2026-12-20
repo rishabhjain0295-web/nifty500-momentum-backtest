@@ -10,10 +10,12 @@ and whether to enforce point-in-time index membership), and see the
 resulting strategy performance vs. the benchmark update live -- the
 Nifty 500 by default, or the matched US index (S&P 500 for the S&P 500
 universe, NASDAQ-100 for NASDAQ-100, Nifty 100 for Nifty 100; every other
-universe keeps the Nifty 500 benchmark, as before). Current holdings are
-annotated with rank/zone from the backtest's own last rebalance, and the
-Place orders dialog shows live holdings -> target quantities -> exact orders
-in one table (no separate ranking page/table).
+universe keeps the Nifty 500 benchmark, as before). The page is split into
+Performance (default), All trades, Portfolio and Data coverage tabs, with
+Place orders / Refresh data as strategy actions above them. Portfolio holds
+the full live momentum ranker plus Current holdings (annotated with rank/zone
+from the backtest's own last rebalance). The Place orders dialog shows live
+holdings -> target quantities -> exact orders in one table.
 
 Rebalancing frequency is itself customizable -- Monthly (the original
 mode, hold 1-12 months, lookback 1-24 months) or Weekly (hold 1-6 weeks,
@@ -42,6 +44,8 @@ from backtest_engine import (
     benchmark_file_for_universe,
     benchmark_label_for_universe,
     build_trade_log,
+    compute_momentum_ranking,
+    compute_trailing_volatility,
     load_wide_daily_field,
     drop_incomplete_periods,
     ensure_mutual_fund_data,
@@ -75,7 +79,9 @@ from streamlit_cache import (
     cached_load_gold,
     cached_load_membership,
     cached_load_mutual_fund_nav,
+    cached_load_current_universe,
     cached_load_prices,
+    cached_load_universe_df,
     cached_load_universe_symbols,
     sync_freq_widget,
     sync_min_price_widget,
@@ -113,8 +119,8 @@ def rank_annotations(rankings_history, n_stocks: int, hold_rank: int) -> dict[st
 
     No compute_momentum_ranking call here: rankings_history comes straight
     out of run_backtest(..., return_rankings=True). Used to annotate the
-    Current holdings table and the order preview, instead of showing a
-    second standalone ranking table.
+    Current holdings table and the order preview; the separate full ranker
+    lives in the Portfolio tab.
     """
     if not rankings_history:
         return {}
@@ -1960,546 +1966,346 @@ if custom_start_date is not None:
         "before this date, so the first rebalance shown isn't cold-started."
     )
 
-if len(strat_rets) > 0:
-    # strat_rets.index[-1] can be an IN-PROGRESS period -- resample() labels
-    # a period by its calendar end (e.g. "2026-10-31") even when only the
-    # first few days of that month/week have actually happened yet, since
-    # it just takes the LAST available row inside that bucket. Showing
-    # that partial period as "the latest return" is misleading (a tiny
-    # number from a few days, not a real rebalance result) -- so prefer
-    # the latest period whose calendar end has actually passed. This is
-    # purely a resample-bucketing artifact, NOT a data-freshness signal --
-    # e.g. with good up-to-date data checked a few days before month-end,
-    # the latest COMPLETE month is naturally last month, same as it would
-    # be for anyone's real brokerage statement.
-    today = pd.Timestamp.today().normalize()
-    complete_periods = strat_rets.index[strat_rets.index <= today]
-    is_partial = len(complete_periods) < len(strat_rets)
-    last_period_date = complete_periods[-1] if len(complete_periods) > 0 else strat_rets.index[-1]
-    last_strat_ret = strat_rets.loc[last_period_date]
-    last_bench_ret = bench_rets.loc[last_period_date] if last_period_date in bench_rets.index else float("nan")
-    st.subheader(f"Latest {period_word}'s return")
-    lcol1, lcol2, lcol3 = st.columns(3)
-    lcol1.metric(
-        f"Strategy, {period_word} ending {last_period_date.date()}", fmt_pct(last_strat_ret),
-        delta=fmt_pct(last_strat_ret - last_bench_ret) + " vs bench" if pd.notna(last_bench_ret) else None,
-    )
-    lcol2.metric(f"{bench_label} benchmark", fmt_pct(last_bench_ret))
-    if is_partial:
-        st.caption(
-            f"The current {period_word} is still in progress (not yet a complete rebalance "
-            f"period) -- showing the last COMPLETE {period_word} instead."
-        )
+# --- Shared strategy state -------------------------------------------------
+# Computed once, before the action bar and the tabs: the Place orders action,
+# the All trades log and the Portfolio tab all need the same completed-rebalance
+# target and rank/zone annotations.
+trade_log_capital = st.number_input(
+    f"Portfolio size for quantity sizing ({_ccy})", min_value=100_000.0, value=1_000_000.0,
+    step=100_000.0, key="trade_log_capital",
+    help="Used for trade-log share quantities and as the order-preview fallback "
+         "capital. Live broker sizing always uses actual holdings value (cash ignored)."
+)
+today_ts = pd.Timestamp.today().normalize()
+complete_holdings = [(d, h) for d, h in holdings_history if d <= today_ts] or holdings_history
+last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
+trade_trading_dates = (
+    daily_close.index if daily_close is not None
+    else cached_load_daily_prices(price_col, stocks_dir)[0].index
+)
+_past_last = (trade_trading_dates[trade_trading_dates <= last_date]
+              if last_date is not None else trade_trading_dates[:0])
+actual_last = _past_last.max() if len(_past_last) else last_date
+exit_rank = n_stocks
+if use_exit_band and exit_band_pct > 0:
+    exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
+# BUY = top N, HOLD = next N (switch-in candidates), SELL = beyond that.
+zone_hold_rank = max(2 * n_stocks, exit_rank)
+rank_info = rank_annotations(rankings_history, n_stocks, zone_hold_rank)
 
-    # Data freshness is a SEPARATE question from the above -- checked
-    # against the raw (unresampled) benchmark file's own last row, since a
-    # resample label (monthly_prices.index.max()) is always a calendar
-    # period-end and can't tell stale data from "the current period just
-    # hasn't finished yet" (exactly the bug the is_partial logic above
-    # works around).
-    try:
-        raw_bench = pd.read_csv(INDEX_DIR / bench_file, index_col=0, parse_dates=True)
-        data_as_of = raw_bench.index.max()
-    except Exception:
-        data_as_of = monthly_prices.index.max()
-    lcol3.metric("Price data as of", str(data_as_of.date()))
-    days_stale = (today - data_as_of).days
-    if days_stale > 10:
-        st.warning(
-            f"Price data is {days_stale} days old -- this app only re-fetches fresh data on a "
-            "genuinely clean container start, not just a code update. If you expect this week's "
-            "data to already be in, the deployed app needs a manual Reboot (Manage app -> "
-            "overflow menu -> Reboot app on Streamlit Cloud) to pick it up."
-        )
-
-st.subheader("Performance")
-cols = st.columns(5)
-labels = ["CAGR", "Volatility", "Sharpe", "MaxDrawdown", "TotalReturn"]
-for col, label in zip(cols, labels):
-    fmt = fmt_ratio if label == "Sharpe" else fmt_pct
-    strat_v = strat_stats[label]
-    bench_v = bench_stats[label]
-    delta = None
-    if label not in ("MaxDrawdown",) and not pd.isna(strat_v) and not pd.isna(bench_v):
-        delta = f"{fmt(strat_v - bench_v) if label != 'Sharpe' else fmt_ratio(strat_v - bench_v)} vs bench"
-    col.metric(label, fmt(strat_v), delta=delta)
-    col.caption(f"Benchmark: {fmt(bench_v)}")
-    if fund_stats is not None:
-        col.caption(f"{compare_fund}: {fmt(fund_stats[label])}")
-
-if post_tax_stats is not None:
-    st.caption("Gross (pre-cost, pre-tax) shown above. Post-cost and post-cost-and-tax below.")
-    cols_pc = st.columns(5)
-    for col, label in zip(cols_pc, labels):
-        fmt = fmt_ratio if label == "Sharpe" else fmt_pct
-        gross_v = strat_stats[label]
-        pc_v = post_cost_stats[label]
-        delta = None
-        if not pd.isna(gross_v) and not pd.isna(pc_v):
-            d = pc_v - gross_v
-            delta = f"{fmt(d) if label != 'Sharpe' else fmt_ratio(d)} vs gross"
-        col.metric(f"{label} (post-cost)", fmt(pc_v), delta=delta)
-    cols_pt = st.columns(5)
-    for col, label in zip(cols_pt, labels):
-        fmt = fmt_ratio if label == "Sharpe" else fmt_pct
-        gross_v = strat_stats[label]
-        pt_v = post_tax_stats[label]
-        delta = None
-        if not pd.isna(gross_v) and not pd.isna(pt_v):
-            d = pt_v - gross_v
-            delta = f"{fmt(d) if label != 'Sharpe' else fmt_ratio(d)} vs gross"
-        col.metric(f"{label} (post-tax)", fmt(pt_v), delta=delta)
-
-    st.markdown(
-        f"**Total transaction cost paid:** {_ccy} {cost_tax_result['total_cost_rs']:,.0f}  |  "
-        f"**Total tax paid:** {_ccy} {cost_tax_result['total_tax_rs']:,.0f}  "
-        f"(on a {_ccy} {capital_base:,.0f} capital base)  |  "
-        f"**Closed trades:** {len(cost_tax_result['closed_trades'])} "
-        f"({cost_tax_result['n_stcg_trades']} short-term, {cost_tax_result['n_ltcg_trades']} long-term)"
-    )
-
-if len(strat_rets) == 0:
-    st.warning(
-        f"No {period_word}s produced a valid portfolio -- likely `Number of stocks held` is "
-        "larger than the number of eligible stocks available early in the sample (a smaller "
-        "Universe like Nifty 50 or Alpha 50 makes this more likely). Try lowering it, shortening "
-        "the lookback, or picking a larger Universe."
-    )
-else:
-    strat_cum = (1 + strat_rets).cumprod()
-
-    st.subheader("Investment value")
-    # Canada 500 defaults to CAD 5,000 (small personal broker account);
-    # other universes keep the existing 1,00,000 default. Edits are kept per
-    # universe so switching universes doesn't leak one market's capital into
-    # another (same pattern as min price / frequency).
-    start_capital_default = sync_start_capital_widget("app_start_capital", universe_label)
-    start_capital = st.number_input(
-        f"Starting capital ({_ccy})", min_value=1_000.0, value=start_capital_default, step=1_000.0,
-        key="app_start_capital",
-        on_change=_save_start_capital_choice, args=("app_start_capital", universe_label),
-        help="What this becomes today, compounding at the strategy's own gross returns shown below."
-    )
-    final_value = start_capital * strat_cum.iloc[-1]
-    st.metric(
-        f"Value today (invested {strat_cum.index[0].date()})", f"{_ccy} {final_value:,.0f}",
-        delta=fmt_pct(strat_cum.iloc[-1] - 1) + " total return",
-    )
-
-    st.subheader("Equity curve")
-    bench_cum = (1 + bench_rets).cumprod()
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=strat_cum.index, y=strat_cum.values, name="Momentum strategy (gross)", line=dict(width=2)))
-    if cost_tax_result is not None:
-        fig.add_trace(go.Scatter(
-            x=cost_tax_result["nav_post_cost"].index, y=cost_tax_result["nav_post_cost"].values,
-            name="Post-cost", line=dict(width=2, dash="dash"),
-        ))
-        fig.add_trace(go.Scatter(
-            x=cost_tax_result["nav_net"].index, y=cost_tax_result["nav_net"].values,
-            name="Post-cost & tax", line=dict(width=2, dash="dot"),
-        ))
-    fig.add_trace(go.Scatter(x=bench_cum.index, y=bench_cum.values, name=bench_label, line=dict(width=2)))
-    if fund_rets is not None:
-        fund_cum = (1 + fund_rets).cumprod()
-        fig.add_trace(go.Scatter(x=fund_cum.index, y=fund_cum.values, name=compare_fund, line=dict(width=2, dash="dashdot")))
-    fig.update_layout(
-        yaxis_type="log" if log_scale else "linear",
-        yaxis_title=f"Growth of {_ccy} 1",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02),
-        margin=dict(t=30, l=10, r=10, b=10),
-        height=450,
-    )
-    st.plotly_chart(fig, width="stretch")
-
-    st.subheader("Drawdown")
-    dd = strat_cum / strat_cum.cummax() - 1
-    bench_dd = bench_cum / bench_cum.cummax() - 1
-    fig_dd = go.Figure()
-    fig_dd.add_trace(go.Scatter(x=dd.index, y=dd.values, name="Momentum strategy", fill="tozeroy"))
-    fig_dd.add_trace(go.Scatter(x=bench_dd.index, y=bench_dd.values, name=bench_label, line=dict(dash="dot")))
-    if fund_rets is not None:
-        fund_dd = fund_cum / fund_cum.cummax() - 1
-        fig_dd.add_trace(go.Scatter(x=fund_dd.index, y=fund_dd.values, name=compare_fund, line=dict(dash="dashdot")))
-    fig_dd.update_layout(
-        yaxis_tickformat=".0%",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02),
-        margin=dict(t=30, l=10, r=10, b=10),
-        height=300,
-    )
-    st.plotly_chart(fig_dd, width="stretch")
-
-    st.subheader("Year-wise returns and drawdown")
-    st.caption(
-        "Max drawdown per year is the worst peak-to-trough decline *experienced during* that "
-        "year, measured from the running cumulative peak since inception (the peak may have "
-        "been set in an earlier year). First/last year may be partial periods."
-    )
-    yt = yearly_table(strat_rets, bench_rets)
-
-    fig_yr = go.Figure()
-    fig_yr.add_trace(go.Bar(x=yt.index, y=yt["strategy_return"], name="Momentum strategy"))
-    fig_yr.add_trace(go.Bar(x=yt.index, y=yt["benchmark_return"], name=bench_label))
-    fig_yr.update_layout(
-        barmode="group",
-        yaxis_title="Calendar-year return",
-        yaxis_tickformat=".0%",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02),
-        margin=dict(t=30, l=10, r=10, b=10),
-        height=350,
-        xaxis=dict(type="category"),
-    )
-    st.plotly_chart(fig_yr, width="stretch")
-
-    fig_yr_dd = go.Figure()
-    fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["strategy_max_drawdown"], name="Momentum strategy"))
-    fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["benchmark_max_drawdown"], name=bench_label))
-    fig_yr_dd.update_layout(
-        barmode="group",
-        yaxis_title="Max drawdown during year",
-        yaxis_tickformat=".0%",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02),
-        margin=dict(t=30, l=10, r=10, b=10),
-        height=350,
-        xaxis=dict(type="category"),
-    )
-    st.plotly_chart(fig_yr_dd, width="stretch")
-
-    with st.expander("Year-wise table"):
-        st.dataframe(yt.style.format("{:.2%}"), height=300)
-        st.download_button(
-            "Download year-wise table as CSV",
-            yt.to_csv().encode("utf-8"),
-            file_name="momentum_backtest_yearly.csv",
-            mime="text/csv",
-        )
-
-    if use_regime_filter and holdings_history:
-        with st.expander("GOLDBEES regime timeline"):
-            segments = []
-            seg_start, seg_regime = holdings_history[0][0], (holdings_history[0][1] == ["GOLD"])
-            for date, holdings in holdings_history[1:]:
-                is_gold = holdings == ["GOLD"]
-                if is_gold != seg_regime:
-                    segments.append((seg_start, date, "GOLDBEES" if seg_regime else "Momentum"))
-                    seg_start, seg_regime = date, is_gold
-            segments.append((seg_start, holdings_history[-1][0], "GOLDBEES" if seg_regime else "Momentum"))
-            seg_df = pd.DataFrame(segments, columns=["start", "last_rebalance", "regime"])
-            n_switches = sum(1 for s in segments if s[2] == "GOLDBEES")
-            st.caption(f"{n_switches} switch(es) into GOLDBEES over the backtest period.")
-            st.dataframe(seg_df, hide_index=True, height=250)
-
-    if leverage_result is not None:
-        with st.expander("MTF leverage overlay: tranche log & interest"):
-            total_interest_rs = leverage_result["interest_series"].sum() * capital_base
-            st.caption(
-                f"{leverage_result['n_tranches']} tranche(s) triggered over the backtest period. "
-                f"Total interest paid: {_ccy} {total_interest_rs:,.0f} (on a {_ccy} {capital_base:,.0f} capital base)."
+st.divider()
+st.markdown("**Strategy actions**")
+_is_ca_broker = is_ca_universe(universe_label)
+_broker_label = "SnapTrade" if _is_ca_broker else "Kotak Neo"
+_action_l, _action_r = st.columns([1, 1])
+with _action_l:
+    if st.button(f"📋 Place orders ({_broker_label})", key="place_orders_btn",
+                 width="stretch",
+                 disabled=is_us_universe(universe_label) or last_holdings == ["GOLD"]
+                          or not complete_holdings,
+                 help="Connect to this universe's broker, preview live holdings vs the "
+                      "current target in one table, then queue the sell/buy orders."):
+        # Fresh diff every time the dialog is (re)opened.
+        st.session_state.pop("kotak_preview", None)
+        st.session_state.pop("ws_preview", None)
+        st.session_state.pop("snap_preview", None)
+        st.session_state["show_kotak_dialog"] = True
+        st.session_state["kotak_dialog_rerun_token"] = False
+        if _is_ca_broker:
+            _snaptrade_orders_dialog(
+                target=last_holdings, asof_date=actual_last,
+                n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
             )
-            if leverage_result["events"]:
-                ev_df = pd.DataFrame(leverage_result["events"])
-                ev_df["date"] = ev_df["date"].dt.date
-                ev_df["start"] = ev_df["start"].dt.date
-                ev_df["end"] = ev_df["end"].dt.date
-                st.dataframe(
-                    ev_df.rename(columns={
-                        "date": "Trigger month", "leg": "Leg", "month_return": "Month return",
-                        "start": "Active from", "end": "Active until",
-                    }).style.format({"Month return": "{:.2%}"}),
-                    hide_index=True, height=250,
-                )
-            else:
-                st.caption("No leverage triggers with these parameters.")
-
-    st.subheader("All trades")
-    st.caption(
-        "Every entry/exit the strategy took, reconstructed as discrete buy/sell orders "
-        "(qty sized at 1/N of portfolio value on entry, held until exit). Independent of "
-        "the cost/tax settings above -- this is a plain summary of strategy activity. "
-        "Still-open positions at the end of the backtest are marked unrealized. "
-        "Entry/exit dates are the ACTUAL last trading day of each rebalance period "
-        "(not the calendar period-end label, which can fall on a weekend or -- for the "
-        "current in-progress period -- in the future), and open positions are those "
-        "after the last COMPLETED rebalance: the in-progress period's rebalance hasn't "
-        "happened yet, so its intended entries/exits are not shown as trades. Entries/"
-        "exits are at rebalance-period closes, before any T+1-execution/stoploss overlay."
-    )
-    if use_stoploss:
-        st.warning(
-            "Stoploss is on, but this table still only reflects REBALANCE-level entries/exits "
-            "(one row per stock per holding period) -- it does not yet break out the intra-period "
-            "stop-outs and re-entries the stoploss overlay simulates for the return curve above. "
-            "The equity curve and performance stats above do already include that activity; this "
-            "trade log's P&L for a period spanning a stop-out just won't match it."
-        )
-    trade_log_capital = st.number_input(
-        f"Portfolio size for quantity sizing ({_ccy})", min_value=100_000.0, value=1_000_000.0,
-        step=100_000.0, key="trade_log_capital",
-    )
-    # Only COMPLETED rebalances count as trades / current positions: the final
-    # resample bucket is the in-progress period, labelled with its future
-    # calendar period-end (e.g. 2026-12-31 while data runs to Dec-04) -- its
-    # "rebalance" hasn't happened yet. Trading dates map each period label to
-    # the actual last trading day the prices printed on (see build_trade_log).
-    today_ts = pd.Timestamp.today().normalize()
-    complete_holdings = [(d, h) for d, h in holdings_history if d <= today_ts] or holdings_history
-    # Rank/zone annotations for the Current holdings table and the order
-    # preview. Zero extra ranking work: this is the Series run_backtest
-    # already computed at the last rebalance.
-    exit_rank = n_stocks
-    if use_exit_band and exit_band_pct > 0:
-        exit_rank = max(n_stocks, int(round(n_stocks * (1 + exit_band_pct / 100.0))))
-    # Display buffer: ranks 11-20 are HOLD (switch-in candidates for the top
-    # 10), beyond that SELL. If the strategy's custom exit band is wider than
-    # 2x N, extend the hold zone to match it instead of disagreeing with the
-    # backtest.
-    zone_hold_rank = max(2 * n_stocks, exit_rank)
-    rank_info = rank_annotations(rankings_history, n_stocks, zone_hold_rank)
-    last_date, last_holdings = complete_holdings[-1] if complete_holdings else (None, [])
-    trade_trading_dates = (
-        daily_close.index if daily_close is not None
-        else cached_load_daily_prices(price_col, stocks_dir)[0].index
-    )
-    trade_log = build_trade_log(
-        monthly_prices, strat_rets, complete_holdings, n_stocks, trade_log_capital,
-        trading_dates=trade_trading_dates,
-    )
-    # Map the ACTUAL trading day of each rebalance label to the ranking the
-    # backtest already computed at that rebalance. Used to annotate each
-    # trade with its entry/exit rank -- still zero extra ranking calls.
-    rank_maps_by_date: dict[pd.Timestamp, dict[str, int]] = {}
-    for label, series in rankings_history:
-        _past = trade_trading_dates[trade_trading_dates <= label]
-        _actual = _past.max() if len(_past) else label
-        rank_maps_by_date[_actual] = {str(s): i + 1 for i, s in enumerate(series.index)}
-    if trade_log.empty:
-        st.caption("No trades yet with these parameters.")
-    else:
-        n_closed = (trade_log["status"] == "closed").sum()
-        n_open = (trade_log["status"] == "open").sum()
-        realized_pnl = trade_log.loc[trade_log["status"] == "closed", "pnl_rs"].sum()
-        unrealized_pnl = trade_log.loc[trade_log["status"] == "open", "pnl_rs"].sum()
-        st.markdown(
-            f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
-            f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
-        )
-        # Open positions first (newest entry first within the group), then
-        # closed trades newest -> oldest. This is the grouping requested for
-        # reviewing what to replace before looking at historical exits.
-        display_log = (
-            trade_log.assign(_is_open=trade_log["status"] == "open")
-            .sort_values(["_is_open", "entry_date", "symbol"],
-                         ascending=[False, False, True])
-            .drop(columns="_is_open")
-        )
-        # Rank columns come from the rankings run_backtest already computed:
-        # Entry/Exit rank at that rebalance, Current rank/zone from the last
-        # one. Green BUY (top N), amber HOLD (next N, switch-in candidates),
-        # red SELL when still held but outside that hold buffer.
-        entry_ranks, exit_ranks = [], []
-        for _sym, _entry, _exit in zip(display_log["symbol"], display_log["entry_date"],
-                                       display_log["exit_date"]):
-            entry_ranks.append(rank_maps_by_date.get(_entry, {}).get(_sym))
-            exit_ranks.append(rank_maps_by_date.get(_exit, {}).get(_sym)
-                              if pd.notna(_exit) else None)
-        display_log["Entry rank"] = entry_ranks
-        display_log["Exit rank"] = exit_ranks
-        display_log["Current rank"] = display_log["symbol"].map(
-            lambda s: rank_info.get(s, {}).get("rank"))
-        display_log["Current zone"] = display_log["symbol"].map(
-            lambda s: rank_info.get(s, {}).get("zone", ""))
-        display_log["In portfolio"] = display_log["symbol"].apply(
-            lambda s: "Yes" if s in last_holdings else "")
-
-        def _rank_fmt(v) -> str:
-            return "" if pd.isna(v) else f"{int(v)}"
-
-        def _highlight_trade(row: pd.Series) -> list:
-            rank = row["Current rank"]
-            if pd.isna(rank):
-                return [""] * len(row)
-            r = int(rank)
-            if row["In portfolio"] == "Yes" and r > zone_hold_rank:
-                return ["background-color: rgba(220, 53, 69, 0.25)"] * len(row)
-            if r <= n_stocks:
-                return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
-            if r <= zone_hold_rank:
-                return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
-            return [""] * len(row)
-
-        st.caption(
-            f"Entry/Exit rank are from the ranking computed at that rebalance; Current rank/zone "
-            f"from the last one (no extra ranking run). Green = BUY (1–{n_stocks}), "
-            f"amber = HOLD ({n_stocks + 1}–{zone_hold_rank}, switch-in candidates), "
-            f"red = still held but ranked outside {zone_hold_rank} (SELL)."
-        )
-        st.dataframe(
-            display_log.style.format({
-                "entry_price": "{:.2f}", "exit_price": "{:.2f}", "qty": "{:.1f}",
-                "pnl_rs": f"{_ccy} {{:,.0f}}", "pnl_pct": "{:.2%}",
-                "Entry rank": _rank_fmt, "Exit rank": _rank_fmt, "Current rank": _rank_fmt,
-            }).apply(_highlight_trade, axis=1),
-            hide_index=True, height=400, width="stretch",
-        )
-        st.download_button(
-            "Download all trades as CSV",
-            display_log.to_csv(index=False).encode("utf-8"),
-            file_name="all_trades.csv",
-            mime="text/csv",
-        )
-
-    if cost_tax_result is not None:
-        with st.expander("Trade log (costs & taxes)"):
-            trades = cost_tax_result["closed_trades"].copy()
-            if not trades.empty:
-                trades["hold_months"] = (trades["hold_days"] / 30.44).round(1)
-                trades["gain_pct_of_capital"] = trades["rupee_gain"] / capital_base
-                st.dataframe(
-                    trades[["symbol", "entry_date", "exit_date", "hold_months", "is_ltcg",
-                            "rupee_gain", "gain_pct_of_capital"]]
-                    .sort_values("exit_date")
-                    .style.format({
-                        "rupee_gain": f"{_ccy} {{:,.0f}}",
-                        "gain_pct_of_capital": "{:.2%}",
-                        "hold_months": "{:.1f}",
-                    }),
-                    height=300,
-                )
-                st.download_button(
-                    "Download trade log as CSV",
-                    trades.to_csv(index=False).encode("utf-8"),
-                    file_name="momentum_backtest_trades.csv",
-                    mime="text/csv",
-                )
-            st.caption(f"Tax paid by financial year-end ({_ccy}):")
-            tax_by_year = cost_tax_result["tax_paid"][cost_tax_result["tax_paid"] > 0]
-            if not tax_by_year.empty:
-                st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format(f"{_ccy} {{:,.0f}}"), height=200)
-
-    col_a, col_b = st.columns([1, 1])
-    with col_a:
-        st.subheader("Current holdings")
-        if complete_holdings:
-            # Same completed-rebalance set as the All Trades log above (defined
-            # there): holdings after the last completed rebalance, dated by the
-            # actual last trading day of that period -- not the future-dated
-            # in-progress period's intended holdings. This IS the target set
-            # passed to the order dialog below.
-            _past = trade_trading_dates[trade_trading_dates <= last_date]
-            actual_last = _past.max() if len(_past) else last_date
-            if last_holdings == ["GOLD"]:
-                st.caption(f"As of {actual_last.date()} (last completed rebalance)")
-                st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
-            else:
-                # Weekly: show both the actual last trading day the prices
-                # printed on AND the Friday period-end label it belongs to
-                # (e.g. data ending Wed Dec-09 sits in the week ending Fri
-                # Dec-11) -- otherwise "As of <Wed>" looks like a midweek
-                # rebalance that never happened.
-                _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
-                         f"week ending {last_date.date()} {last_date.day_name()})"
-                         if is_weekly else f"As of {actual_last.date()}")
-                st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
-                           "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
-                           "own last rebalance ranking (no extra ranking run).")
-                _hold_rows = []
-                for _s in last_holdings:
-                    _r = rank_info.get(_s, {})
-                    _hold_rows.append({
-                        "Symbol": _s,
-                        "Rank": _r.get("rank", ""),
-                        "Zone": _r.get("zone", ""),
-                    })
-                st.dataframe(pd.DataFrame(_hold_rows), hide_index=True, height=300)
-                # --- Place orders: Kotak Neo (India) / Wealthsimple (Canada) ---
-                _is_ca_broker = is_ca_universe(universe_label)
-                _broker_label = "SnapTrade" if _is_ca_broker else "Kotak Neo"
-                if st.button(f"📋 Place orders ({_broker_label})", key="place_orders_btn",
-                             disabled=is_us_universe(universe_label) or last_holdings == ["GOLD"],
-                             help="Opens a dialog: connect to the broker for this universe "
-                                  "(credentials asked in the popup), the order preview vs your "
-                                  "live holdings builds automatically, then execute with "
-                                  "confirmation. Kotak requires this host's IP whitelisted; "
-                                  "Canada connects Wealthsimple via SnapTrade's portal."):
-                    # Fresh diff every time the dialog is (re)opened: drop
-                    # any cached preview so it auto-rebuilds from live
-                    # holdings/quotes instead of re-showing the old one.
-                    st.session_state.pop("kotak_preview", None)
-                    st.session_state.pop("ws_preview", None)
-                    st.session_state.pop("snap_preview", None)
-                    st.session_state["show_kotak_dialog"] = True
-                    st.session_state["kotak_dialog_rerun_token"] = False
-                    if _is_ca_broker:
-                        _snaptrade_orders_dialog(
-                            target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
-                        )
-                    else:
-                        _kotak_orders_dialog(
-                            target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
-                        )
-                elif (st.session_state.get("show_kotak_dialog")
-                      and st.session_state.get("kotak_dialog_rerun_token")):
-                    # A FULL-app rerun caused by a dialog-internal rerun
-                    # (token set): reopen the dialog once. The dialog
-                    # consumes the token on entry.
-                    if _is_ca_broker:
-                        _snaptrade_orders_dialog(
-                            target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
-                        )
-                    else:
-                        _kotak_orders_dialog(
-                            target=last_holdings, asof_date=actual_last,
-                            n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
-                        )
-                elif st.session_state.get("show_kotak_dialog"):
-                    # External rerun (index/universe change, page reload,
-                    # other widgets) with no dialog rerun token: do NOT
-                    # resurrect the popup -- clear the stale flag. (Closing
-                    # via X also clears it via _clear_kotak_dialog_flag.)
-                    st.session_state["show_kotak_dialog"] = False
-                if is_us_universe(universe_label):
-                    st.caption("Broker execution: India = Kotak Neo, Canada (TSX/CDRs) = Wealthsimple via SnapTrade. US universes use the Manual page/CSV lists.")
-                if st.session_state.get("broker_exec_results"):
-                    with st.expander("Last broker execution results"):
-                        st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
         else:
-            st.caption("No rebalance has occurred yet with these parameters.")
+            _kotak_orders_dialog(
+                target=last_holdings, asof_date=actual_last,
+                n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
+            )
+    elif (st.session_state.get("show_kotak_dialog")
+          and st.session_state.get("kotak_dialog_rerun_token")):
+        if _is_ca_broker:
+            _snaptrade_orders_dialog(
+                target=last_holdings, asof_date=actual_last,
+                n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
+            )
+        else:
+            _kotak_orders_dialog(
+                target=last_holdings, asof_date=actual_last,
+                n_stocks=n_stocks, capital=trade_log_capital, rank_info=rank_info,
+            )
+    elif st.session_state.get("show_kotak_dialog"):
+        st.session_state["show_kotak_dialog"] = False
+    if is_us_universe(universe_label):
+        st.caption("US universes use the Manual page / CSV order lists.")
+with _action_r:
+    if st.button("🔄 Refresh price data to latest", width="stretch",
+                 help="Download the latest data-v1 Release zip for this universe's market "
+                      "and replace the local price files, then reload. Takes ~30s-2min."):
+        with st.spinner(f"Downloading latest {stocks_dir.name} prices from the data-v1 Release..."):
+            try:
+                refresh_stock_data_for_universe(universe_label)
+            except Exception as _refresh_e:
+                st.error(f"Data refresh failed ({_refresh_e}) -- existing local data was kept. "
+                         "Check network/GitHub, or run the weekly workflow from GitHub Actions, then retry.")
+            else:
+                st.cache_data.clear()
+                st.success("Prices refreshed to the latest Release data -- reloading...")
+                st.rerun()
+st.divider()
 
-    with col_b:
-        st.subheader("Data coverage")
-        st.write(f"**Stocks loaded:** {monthly_prices.shape[1]}")
-        # End date is the actual last trading day in the daily data, not the
-        # final resample label (which can be a weekend/holiday month-end).
-        _last_td = trade_trading_dates.max()
-        st.write(f"**Date range:** {monthly_prices.index.min().date()} to {_last_td.date()} ({_last_td.day_name()}; last trading day in data)")
-        # Manual data refresh: bootstrap only runs when a dir is EMPTY, so
-        # stale local prices would otherwise persist forever (e.g. Canada
-        # stuck at 2026-12-09). This pulls the latest data-v1 Release zip
-        # for the CURRENT universe's market, replaces the files, clears
-        # caches, and reloads. (Index/universe small files ship via git
-        # deploy; the weekly Actions job produces the zips.)
-        if st.button("🔄 Refresh price data to latest", width="stretch",
-                     help="Download the latest data-v1 Release zip for this universe's market "
-                          "and replace the local price files, then reload. Takes ~30s-2min "
-                          "on a slow connection; the page re-renders with fresh dates when done."):
-            with st.spinner(f"Downloading latest {stocks_dir.name} prices from the data-v1 Release..."):
-                try:
-                    refresh_stock_data_for_universe(universe_label)
-                except Exception as _refresh_e:
-                    st.error(f"Data refresh failed ({_refresh_e}) -- existing local data was kept. "
-                             "Check network/GitHub, or run the weekly workflow from GitHub Actions, then retry.")
+tab_performance, tab_trades, tab_portfolio, tab_data = st.tabs(
+    ["Performance", "All trades", "Portfolio", "Data coverage"]
+)
+
+with tab_performance:
+    if len(strat_rets) > 0:
+        # strat_rets.index[-1] can be an IN-PROGRESS period -- resample() labels
+        # a period by its calendar end (e.g. "2026-10-31") even when only the
+        # first few days of that month/week have actually happened yet, since
+        # it just takes the LAST available row inside that bucket. Showing
+        # that partial period as "the latest return" is misleading (a tiny
+        # number from a few days, not a real rebalance result) -- so prefer
+        # the latest period whose calendar end has actually passed. This is
+        # purely a resample-bucketing artifact, NOT a data-freshness signal --
+        # e.g. with good up-to-date data checked a few days before month-end,
+        # the latest COMPLETE month is naturally last month, same as it would
+        # be for anyone's real brokerage statement.
+        today = pd.Timestamp.today().normalize()
+        complete_periods = strat_rets.index[strat_rets.index <= today]
+        is_partial = len(complete_periods) < len(strat_rets)
+        last_period_date = complete_periods[-1] if len(complete_periods) > 0 else strat_rets.index[-1]
+        last_strat_ret = strat_rets.loc[last_period_date]
+        last_bench_ret = bench_rets.loc[last_period_date] if last_period_date in bench_rets.index else float("nan")
+        st.subheader(f"Latest {period_word}'s return")
+        lcol1, lcol2, lcol3 = st.columns(3)
+        lcol1.metric(
+            f"Strategy, {period_word} ending {last_period_date.date()}", fmt_pct(last_strat_ret),
+            delta=fmt_pct(last_strat_ret - last_bench_ret) + " vs bench" if pd.notna(last_bench_ret) else None,
+        )
+        lcol2.metric(f"{bench_label} benchmark", fmt_pct(last_bench_ret))
+        if is_partial:
+            st.caption(
+                f"The current {period_word} is still in progress (not yet a complete rebalance "
+                f"period) -- showing the last COMPLETE {period_word} instead."
+            )
+
+        # Data freshness is a SEPARATE question from the above -- checked
+        # against the raw (unresampled) benchmark file's own last row, since a
+        # resample label (monthly_prices.index.max()) is always a calendar
+        # period-end and can't tell stale data from "the current period just
+        # hasn't finished yet" (exactly the bug the is_partial logic above
+        # works around).
+        try:
+            raw_bench = pd.read_csv(INDEX_DIR / bench_file, index_col=0, parse_dates=True)
+            data_as_of = raw_bench.index.max()
+        except Exception:
+            data_as_of = monthly_prices.index.max()
+        lcol3.metric("Price data as of", str(data_as_of.date()))
+        days_stale = (today - data_as_of).days
+        if days_stale > 10:
+            st.warning(
+                f"Price data is {days_stale} days old -- this app only re-fetches fresh data on a "
+                "genuinely clean container start, not just a code update. If you expect this week's "
+                "data to already be in, the deployed app needs a manual Reboot (Manage app -> "
+                "overflow menu -> Reboot app on Streamlit Cloud) to pick it up."
+            )
+    st.subheader("Performance")
+    cols = st.columns(5)
+    labels = ["CAGR", "Volatility", "Sharpe", "MaxDrawdown", "TotalReturn"]
+    for col, label in zip(cols, labels):
+        fmt = fmt_ratio if label == "Sharpe" else fmt_pct
+        strat_v = strat_stats[label]
+        bench_v = bench_stats[label]
+        delta = None
+        if label not in ("MaxDrawdown",) and not pd.isna(strat_v) and not pd.isna(bench_v):
+            delta = f"{fmt(strat_v - bench_v) if label != 'Sharpe' else fmt_ratio(strat_v - bench_v)} vs bench"
+        col.metric(label, fmt(strat_v), delta=delta)
+        col.caption(f"Benchmark: {fmt(bench_v)}")
+        if fund_stats is not None:
+            col.caption(f"{compare_fund}: {fmt(fund_stats[label])}")
+
+    if post_tax_stats is not None:
+        st.caption("Gross (pre-cost, pre-tax) shown above. Post-cost and post-cost-and-tax below.")
+        cols_pc = st.columns(5)
+        for col, label in zip(cols_pc, labels):
+            fmt = fmt_ratio if label == "Sharpe" else fmt_pct
+            gross_v = strat_stats[label]
+            pc_v = post_cost_stats[label]
+            delta = None
+            if not pd.isna(gross_v) and not pd.isna(pc_v):
+                d = pc_v - gross_v
+                delta = f"{fmt(d) if label != 'Sharpe' else fmt_ratio(d)} vs gross"
+            col.metric(f"{label} (post-cost)", fmt(pc_v), delta=delta)
+        cols_pt = st.columns(5)
+        for col, label in zip(cols_pt, labels):
+            fmt = fmt_ratio if label == "Sharpe" else fmt_pct
+            gross_v = strat_stats[label]
+            pt_v = post_tax_stats[label]
+            delta = None
+            if not pd.isna(gross_v) and not pd.isna(pt_v):
+                d = pt_v - gross_v
+                delta = f"{fmt(d) if label != 'Sharpe' else fmt_ratio(d)} vs gross"
+            col.metric(f"{label} (post-tax)", fmt(pt_v), delta=delta)
+
+        st.markdown(
+            f"**Total transaction cost paid:** {_ccy} {cost_tax_result['total_cost_rs']:,.0f}  |  "
+            f"**Total tax paid:** {_ccy} {cost_tax_result['total_tax_rs']:,.0f}  "
+            f"(on a {_ccy} {capital_base:,.0f} capital base)  |  "
+            f"**Closed trades:** {len(cost_tax_result['closed_trades'])} "
+            f"({cost_tax_result['n_stcg_trades']} short-term, {cost_tax_result['n_ltcg_trades']} long-term)"
+        )
+    if len(strat_rets) == 0:
+        st.warning(
+            f"No {period_word}s produced a valid portfolio -- likely `Number of stocks held` is "
+            "larger than the number of eligible stocks available early in the sample (a smaller "
+            "Universe like Nifty 50 or Alpha 50 makes this more likely). Try lowering it, shortening "
+            "the lookback, or picking a larger Universe."
+        )
+    else:
+        strat_cum = (1 + strat_rets).cumprod()
+
+        st.subheader("Investment value")
+        # Canada 500 defaults to CAD 5,000 (small personal broker account);
+        # other universes keep the existing 1,00,000 default. Edits are kept per
+        # universe so switching universes doesn't leak one market's capital into
+        # another (same pattern as min price / frequency).
+        start_capital_default = sync_start_capital_widget("app_start_capital", universe_label)
+        start_capital = st.number_input(
+            f"Starting capital ({_ccy})", min_value=1_000.0, value=start_capital_default, step=1_000.0,
+            key="app_start_capital",
+            on_change=_save_start_capital_choice, args=("app_start_capital", universe_label),
+            help="What this becomes today, compounding at the strategy's own gross returns shown below."
+        )
+        final_value = start_capital * strat_cum.iloc[-1]
+        st.metric(
+            f"Value today (invested {strat_cum.index[0].date()})", f"{_ccy} {final_value:,.0f}",
+            delta=fmt_pct(strat_cum.iloc[-1] - 1) + " total return",
+        )
+
+        st.subheader("Equity curve")
+        bench_cum = (1 + bench_rets).cumprod()
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=strat_cum.index, y=strat_cum.values, name="Momentum strategy (gross)", line=dict(width=2)))
+        if cost_tax_result is not None:
+            fig.add_trace(go.Scatter(
+                x=cost_tax_result["nav_post_cost"].index, y=cost_tax_result["nav_post_cost"].values,
+                name="Post-cost", line=dict(width=2, dash="dash"),
+            ))
+            fig.add_trace(go.Scatter(
+                x=cost_tax_result["nav_net"].index, y=cost_tax_result["nav_net"].values,
+                name="Post-cost & tax", line=dict(width=2, dash="dot"),
+            ))
+        fig.add_trace(go.Scatter(x=bench_cum.index, y=bench_cum.values, name=bench_label, line=dict(width=2)))
+        if fund_rets is not None:
+            fund_cum = (1 + fund_rets).cumprod()
+            fig.add_trace(go.Scatter(x=fund_cum.index, y=fund_cum.values, name=compare_fund, line=dict(width=2, dash="dashdot")))
+        fig.update_layout(
+            yaxis_type="log" if log_scale else "linear",
+            yaxis_title=f"Growth of {_ccy} 1",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            margin=dict(t=30, l=10, r=10, b=10),
+            height=450,
+        )
+        st.plotly_chart(fig, width="stretch")
+
+        st.subheader("Drawdown")
+        dd = strat_cum / strat_cum.cummax() - 1
+        bench_dd = bench_cum / bench_cum.cummax() - 1
+        fig_dd = go.Figure()
+        fig_dd.add_trace(go.Scatter(x=dd.index, y=dd.values, name="Momentum strategy", fill="tozeroy"))
+        fig_dd.add_trace(go.Scatter(x=bench_dd.index, y=bench_dd.values, name=bench_label, line=dict(dash="dot")))
+        if fund_rets is not None:
+            fund_dd = fund_cum / fund_cum.cummax() - 1
+            fig_dd.add_trace(go.Scatter(x=fund_dd.index, y=fund_dd.values, name=compare_fund, line=dict(dash="dashdot")))
+        fig_dd.update_layout(
+            yaxis_tickformat=".0%",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            margin=dict(t=30, l=10, r=10, b=10),
+            height=300,
+        )
+        st.plotly_chart(fig_dd, width="stretch")
+
+        st.subheader("Year-wise returns and drawdown")
+        st.caption(
+            "Max drawdown per year is the worst peak-to-trough decline *experienced during* that "
+            "year, measured from the running cumulative peak since inception (the peak may have "
+            "been set in an earlier year). First/last year may be partial periods."
+        )
+        yt = yearly_table(strat_rets, bench_rets)
+
+        fig_yr = go.Figure()
+        fig_yr.add_trace(go.Bar(x=yt.index, y=yt["strategy_return"], name="Momentum strategy"))
+        fig_yr.add_trace(go.Bar(x=yt.index, y=yt["benchmark_return"], name=bench_label))
+        fig_yr.update_layout(
+            barmode="group",
+            yaxis_title="Calendar-year return",
+            yaxis_tickformat=".0%",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            margin=dict(t=30, l=10, r=10, b=10),
+            height=350,
+            xaxis=dict(type="category"),
+        )
+        st.plotly_chart(fig_yr, width="stretch")
+
+        fig_yr_dd = go.Figure()
+        fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["strategy_max_drawdown"], name="Momentum strategy"))
+        fig_yr_dd.add_trace(go.Bar(x=yt.index, y=yt["benchmark_max_drawdown"], name=bench_label))
+        fig_yr_dd.update_layout(
+            barmode="group",
+            yaxis_title="Max drawdown during year",
+            yaxis_tickformat=".0%",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            margin=dict(t=30, l=10, r=10, b=10),
+            height=350,
+            xaxis=dict(type="category"),
+        )
+        st.plotly_chart(fig_yr_dd, width="stretch")
+
+        with st.expander("Year-wise table"):
+            st.dataframe(yt.style.format("{:.2%}"), height=300)
+            st.download_button(
+                "Download year-wise table as CSV",
+                yt.to_csv().encode("utf-8"),
+                file_name="momentum_backtest_yearly.csv",
+                mime="text/csv",
+            )
+
+        if use_regime_filter and holdings_history:
+            with st.expander("GOLDBEES regime timeline"):
+                segments = []
+                seg_start, seg_regime = holdings_history[0][0], (holdings_history[0][1] == ["GOLD"])
+                for date, holdings in holdings_history[1:]:
+                    is_gold = holdings == ["GOLD"]
+                    if is_gold != seg_regime:
+                        segments.append((seg_start, date, "GOLDBEES" if seg_regime else "Momentum"))
+                        seg_start, seg_regime = date, is_gold
+                segments.append((seg_start, holdings_history[-1][0], "GOLDBEES" if seg_regime else "Momentum"))
+                seg_df = pd.DataFrame(segments, columns=["start", "last_rebalance", "regime"])
+                n_switches = sum(1 for s in segments if s[2] == "GOLDBEES")
+                st.caption(f"{n_switches} switch(es) into GOLDBEES over the backtest period.")
+                st.dataframe(seg_df, hide_index=True, height=250)
+
+        if leverage_result is not None:
+            with st.expander("MTF leverage overlay: tranche log & interest"):
+                total_interest_rs = leverage_result["interest_series"].sum() * capital_base
+                st.caption(
+                    f"{leverage_result['n_tranches']} tranche(s) triggered over the backtest period. "
+                    f"Total interest paid: {_ccy} {total_interest_rs:,.0f} (on a {_ccy} {capital_base:,.0f} capital base)."
+                )
+                if leverage_result["events"]:
+                    ev_df = pd.DataFrame(leverage_result["events"])
+                    ev_df["date"] = ev_df["date"].dt.date
+                    ev_df["start"] = ev_df["start"].dt.date
+                    ev_df["end"] = ev_df["end"].dt.date
+                    st.dataframe(
+                        ev_df.rename(columns={
+                            "date": "Trigger month", "leg": "Leg", "month_return": "Month return",
+                            "start": "Active from", "end": "Active until",
+                        }).style.format({"Month return": "{:.2%}"}),
+                        hide_index=True, height=250,
+                    )
                 else:
-                    st.cache_data.clear()
-                    st.success("Prices refreshed to the latest Release data -- reloading...")
-                    st.rerun()
-        if membership is not None:
-            avg_eligible = membership.sum(axis=1).replace(0, np.nan).mean()
-            st.write(f"**Avg. eligible stocks/{period_word} (point-in-time):** {avg_eligible:.0f}")
-        st.write(f"**Rebalances:** {len(complete_holdings)}")
-
+                    st.caption("No leverage triggers with these parameters.")
     with st.expander(f"{period_word.capitalize()}ly returns (strategy vs benchmark)"):
         out = pd.DataFrame({"strategy_return": strat_rets, "benchmark_return": bench_rets})
         st.dataframe(out.style.format("{:.2%}"), height=300)
@@ -2510,11 +2316,304 @@ else:
             mime="text/csv",
         )
 
-st.divider()
-st.caption(
-    "Point-in-time membership calendar is best-effort: authoritative (NSE-published) for "
-    "1998-2020, approximated from periodic snapshot diffs for 2020-2026. ~25% of historical "
-    "constituent names could not be resolved to a live ticker -- those are almost entirely "
-    "companies that were delisted, merged, or liquidated, with no tradable price series "
-    "available anywhere. See build_membership_calendar.py for details."
-)
+with tab_trades:
+    if len(strat_rets) == 0:
+        st.warning("No rebalances produced a trade log with these parameters.")
+    else:
+        st.subheader("All trades")
+        st.caption(
+            "Every entry/exit the strategy took, reconstructed as discrete buy/sell orders "
+            "(qty sized at 1/N of portfolio value on entry, held until exit). Independent of "
+            "the cost/tax settings above -- this is a plain summary of strategy activity. "
+            "Still-open positions at the end of the backtest are marked unrealized. "
+            "Entry/exit dates are the ACTUAL last trading day of each rebalance period "
+            "(not the calendar period-end label, which can fall on a weekend or -- for the "
+            "current in-progress period -- in the future), and open positions are those "
+            "after the last COMPLETED rebalance: the in-progress period's rebalance hasn't "
+            "happened yet, so its intended entries/exits are not shown as trades. Entries/"
+            "exits are at rebalance-period closes, before any T+1-execution/stoploss overlay."
+        )
+        if use_stoploss:
+            st.warning(
+                "Stoploss is on, but this table still only reflects REBALANCE-level entries/exits "
+                "(one row per stock per holding period) -- it does not yet break out the intra-period "
+                "stop-outs and re-entries the stoploss overlay simulates for the return curve. "
+                "The equity curve and performance stats shown on the Performance tab already "
+                "include that activity; this trade log's P&L for a period spanning a stop-out "
+                "just won't match it."
+            )
+        trade_log = build_trade_log(
+            monthly_prices, strat_rets, complete_holdings, n_stocks, trade_log_capital,
+            trading_dates=trade_trading_dates,
+        )
+        if trade_log.empty:
+            st.caption("No trades yet with these parameters.")
+        else:
+            n_closed = (trade_log["status"] == "closed").sum()
+            n_open = (trade_log["status"] == "open").sum()
+            realized_pnl = trade_log.loc[trade_log["status"] == "closed", "pnl_rs"].sum()
+            unrealized_pnl = trade_log.loc[trade_log["status"] == "open", "pnl_rs"].sum()
+            st.markdown(
+                f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
+                f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
+            )
+            # Open positions (after the latest completed rebalance) first, newest
+            # entry first within each group -- otherwise long-held survivors with
+            # old entry dates sort far below the recent entrants.
+            display_log = (
+                trade_log.assign(_is_open=trade_log["status"] == "open")
+                .sort_values(["_is_open", "entry_date"], ascending=[False, False])
+                .drop(columns="_is_open")
+            )
+            st.dataframe(
+                display_log.style.format({
+                    "entry_price": "{:.2f}", "exit_price": "{:.2f}", "qty": "{:.1f}",
+                    "pnl_rs": f"{_ccy} {{:,.0f}}", "pnl_pct": "{:.2%}",
+                }),
+                hide_index=True, height=400,
+            )
+            st.download_button(
+                "Download all trades as CSV",
+                trade_log.to_csv(index=False).encode("utf-8"),
+                file_name="all_trades.csv",
+                mime="text/csv",
+            )
+        if cost_tax_result is not None:
+            with st.expander("Trade log (costs & taxes)"):
+                trades = cost_tax_result["closed_trades"].copy()
+                if not trades.empty:
+                    trades["hold_months"] = (trades["hold_days"] / 30.44).round(1)
+                    trades["gain_pct_of_capital"] = trades["rupee_gain"] / capital_base
+                    st.dataframe(
+                        trades[["symbol", "entry_date", "exit_date", "hold_months", "is_ltcg",
+                                "rupee_gain", "gain_pct_of_capital"]]
+                        .sort_values("exit_date")
+                        .style.format({
+                            "rupee_gain": f"{_ccy} {{:,.0f}}",
+                            "gain_pct_of_capital": "{:.2%}",
+                            "hold_months": "{:.1f}",
+                        }),
+                        height=300,
+                    )
+                    st.download_button(
+                        "Download trade log as CSV",
+                        trades.to_csv(index=False).encode("utf-8"),
+                        file_name="momentum_backtest_trades.csv",
+                        mime="text/csv",
+                    )
+                st.caption(f"Tax paid by financial year-end ({_ccy}):")
+                tax_by_year = cost_tax_result["tax_paid"][cost_tax_result["tax_paid"] > 0]
+                if not tax_by_year.empty:
+                    st.dataframe(tax_by_year.to_frame("tax_paid_rs").style.format(f"{_ccy} {{:,.0f}}"), height=200)
+
+with tab_portfolio:
+    st.subheader("Momentum ranking")
+    with st.container(border=True):
+        st.caption(
+            "Full live ranking of the selected universe's current constituents, using the "
+            "SAME sidebar filters as the backtest (frequency, lookback, skip, min price, "
+            "ranking method and all data filters). Background: green BUY, amber HOLD "
+            "(switch-in candidates), red SELL beyond the hold zone."
+        )
+        rank_c1, rank_c2, rank_c3 = st.columns([1, 1, 1])
+        with rank_c1:
+            use_custom_date = st.checkbox(
+                "Check a previous date instead of the latest", value=False,
+                key="portfolio_ranker_custom_date",
+                help="Snaps to the latest completed period on or before the chosen date.",
+            )
+        with rank_c2:
+            top_n = st.number_input(
+                "Highlight top N (BUY zone)", min_value=1, max_value=100,
+                value=int(n_stocks), step=1, key="portfolio_ranker_top_n",
+            )
+        with rank_c3:
+            exit_rank_input = st.number_input(
+                "Hold zone up to rank", min_value=int(top_n), max_value=500,
+                value=int(max(zone_hold_rank, top_n)), step=1, key="portfolio_ranker_exit_rank",
+                help="Ranks N+1..this are HOLD (keep if owned, don't buy new); beyond = SELL.",
+            )
+        custom_as_of_date = None
+        if use_custom_date:
+            custom_as_of_date = st.date_input(
+                "As-of date", value=pd.Timestamp.today() - pd.DateOffset(months=6),
+                min_value=pd.Timestamp("1998-01-01"), key="portfolio_ranker_asof",
+            )
+        _rank_prices = monthly_prices
+        if custom_as_of_date is not None:
+            _eligible = _rank_prices.index[_rank_prices.index <= pd.Timestamp(custom_as_of_date)]
+            if len(_eligible) == 0:
+                st.warning(f"No price data on or before {pd.Timestamp(custom_as_of_date).date()} -- pick a later date.")
+            else:
+                as_of_date = _eligible.max()
+        else:
+            as_of_date = _rank_prices.index.max() if len(_rank_prices) else None
+
+        if as_of_date is not None:
+            ranked = compute_momentum_ranking(
+                _rank_prices, None, as_of_date, lookback_months, skip_months, min_price,
+                allowed_symbols,
+                max_volatility_pct=max_volatility_pct, use_risk_adjusted=use_risk_adjusted,
+                max_trailing_return_pct=max_trailing_return_pct,
+                daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
+                max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
+            )
+            _fell_back = False
+            if custom_as_of_date is None and (ranked is None or ranked.empty) and len(_rank_prices.index) > 1:
+                # Sparse latest period (symbols refresh independently) -- retry
+                # the last few completed periods, as the old ranker page did.
+                for _fb in reversed(_rank_prices.index[:-1][-3:]):
+                    _cand = compute_momentum_ranking(
+                        _rank_prices, None, _fb, lookback_months, skip_months, min_price,
+                        allowed_symbols,
+                        max_volatility_pct=max_volatility_pct, use_risk_adjusted=use_risk_adjusted,
+                        max_trailing_return_pct=max_trailing_return_pct,
+                        daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
+                        max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+                        debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
+                    )
+                    if _cand is not None and not _cand.empty:
+                        as_of_date, ranked, _fell_back = _fb, _cand, True
+                        break
+            if ranked is None or ranked.empty:
+                st.warning("Not enough price history to compute a ranking with these parameters.")
+            else:
+                _universe_df = cached_load_current_universe()
+                name_by_symbol = dict(zip(_universe_df["Symbol"], _universe_df["Company Name"]))
+                industry_by_symbol = (
+                    dict(zip(_universe_df["Symbol"], _universe_df["Industry"]))
+                    if "Industry" in _universe_df.columns else {}
+                )
+                if is_non_india:
+                    _udf = cached_load_universe_df(universe_label)
+                    if "Company Name" in _udf.columns:
+                        name_by_symbol = dict(zip(_udf["Symbol"], _udf["Company Name"]))
+                    _sector_col = next((c for c in _udf.columns if "Sector" in c), None)
+                    if _sector_col is not None:
+                        industry_by_symbol = dict(zip(_udf["Symbol"], _udf[_sector_col]))
+
+                score_col = "RiskAdjustedScore" if use_risk_adjusted else "TrailingReturn"
+                table = ranked.to_frame(score_col).reset_index()
+                table.columns = ["Symbol", score_col]
+                table.insert(0, "Rank", range(1, len(table) + 1))
+                table["Company Name"] = table["Symbol"].map(name_by_symbol).fillna("-")
+                table["Industry"] = table["Symbol"].map(industry_by_symbol).fillna("-")
+                table["LastPrice"] = table["Symbol"].map(_rank_prices.loc[as_of_date])
+                _price_col = f"LastPrice ({_ccy})"
+                table = table.rename(columns={"LastPrice": _price_col})
+                _vol = compute_trailing_volatility(
+                    _rank_prices, as_of_date, lookback_months, skip_months)
+                table["Volatility"] = table["Symbol"].map(_vol) if _vol is not None else None
+
+                def _zone(r: int) -> str:
+                    if r <= top_n:
+                        return "BUY"
+                    if r <= exit_rank_input:
+                        return "HOLD"
+                    return "SELL"
+
+                table["Zone"] = table["Rank"].apply(_zone)
+                n_buy = int((table["Zone"] == "BUY").sum())
+                n_hold = int((table["Zone"] == "HOLD").sum())
+                _past_rank = trade_trading_dates[trade_trading_dates <= as_of_date]
+                _actual_rank = _past_rank.max() if len(_past_rank) else as_of_date
+                _asof_text = (
+                    f"Ranking as of {_actual_rank.date()} ({_actual_rank.day_name()}; "
+                    f"week ending {as_of_date.date()} {as_of_date.day_name()})"
+                    if is_weekly else f"Ranking as of {_actual_rank.date()}"
+                )
+                st.markdown(
+                    f"**{_asof_text}**  |  **{n_buy}** BUY (1–{top_n})  |  "
+                    f"**{n_hold}** HOLD ({top_n + 1}–{exit_rank_input})  |  "
+                    f"**{len(table)}** ranked"
+                )
+                if _fell_back:
+                    st.caption("Latest period was sparse -- fell back to the most recent complete one with data.")
+                if custom_as_of_date is not None:
+                    st.info("Historical ranking: prices/scores as of the date above, but company "
+                            "name and industry are from the current constituent list.")
+
+                def _highlight_zone(row: pd.Series) -> list:
+                    if row["Zone"] == "BUY":
+                        return ["background-color: rgba(46, 160, 67, 0.25)"] * len(row)
+                    if row["Zone"] == "HOLD":
+                        return ["background-color: rgba(210, 153, 34, 0.2)"] * len(row)
+                    return [""] * len(row)
+
+                _score_fmt = "{:.2f}" if use_risk_adjusted else "{:.2%}"
+                st.dataframe(
+                    table[["Rank", "Symbol", "Company Name", "Industry", score_col,
+                           "Volatility", _price_col, "Zone"]]
+                    .style.apply(_highlight_zone, axis=1)
+                    .format({score_col: _score_fmt, "Volatility": "{:.2%}", _price_col: "{:.2f}"}),
+                    hide_index=True, height=560, width="stretch",
+                )
+                st.download_button(
+                    "Download full ranking as CSV",
+                    table.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{UNIVERSES.get(universe_label, 'all')}_ranking_{as_of_date.date()}.csv",
+                    mime="text/csv",
+                )
+    st.subheader("Current holdings")
+    if complete_holdings:
+        # Same completed-rebalance set as the All Trades log above (defined
+        # there): holdings after the last completed rebalance, dated by the
+        # actual last trading day of that period -- not the future-dated
+        # in-progress period's intended holdings. This IS the target set
+        # passed to the order dialog below.
+        _past = trade_trading_dates[trade_trading_dates <= last_date]
+        actual_last = _past.max() if len(_past) else last_date
+        if last_holdings == ["GOLD"]:
+            st.caption(f"As of {actual_last.date()} (last completed rebalance)")
+            st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
+        else:
+            # Weekly: show both the actual last trading day the prices
+            # printed on AND the Friday period-end label it belongs to
+            # (e.g. data ending Wed Dec-09 sits in the week ending Fri
+            # Dec-11) -- otherwise "As of <Wed>" looks like a midweek
+            # rebalance that never happened.
+            _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
+                     f"week ending {last_date.date()} {last_date.day_name()})"
+                     if is_weekly else f"As of {actual_last.date()}")
+            st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
+                       "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
+                       "own last rebalance ranking (no extra ranking run).")
+            _hold_rows = []
+            for _s in last_holdings:
+                _r = rank_info.get(_s, {})
+                _hold_rows.append({
+                    "Symbol": _s,
+                    "Rank": _r.get("rank", ""),
+                    "Zone": _r.get("zone", ""),
+                })
+            st.dataframe(pd.DataFrame(_hold_rows), hide_index=True, height=300)
+            st.caption("Target set above is what **Place orders** (top of page) uses. "
+                       "Rank/Zone come from the backtest's own last rebalance.")
+            if st.session_state.get("broker_exec_results"):
+                with st.expander("Last broker execution results"):
+                    st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
+    else:
+        st.caption("No rebalance has occurred yet with these parameters.")
+
+with tab_data:
+    st.subheader("Data coverage")
+    st.write(f"**Stocks loaded:** {monthly_prices.shape[1]}")
+    # End date is the actual last trading day in the daily data, not the
+    # final resample label (which can be a weekend/holiday month-end).
+    _last_td = trade_trading_dates.max()
+    st.write(f"**Date range:** {monthly_prices.index.min().date()} to {_last_td.date()} ({_last_td.day_name()}; last trading day in data)")
+    # Refresh lives with the other strategy actions above the tabs.
+    if membership is not None:
+        avg_eligible = membership.sum(axis=1).replace(0, np.nan).mean()
+        st.write(f"**Avg. eligible stocks/{period_word} (point-in-time):** {avg_eligible:.0f}")
+    st.write(f"**Rebalances:** {len(complete_holdings)}")
+
+    st.divider()
+    st.caption(
+        "Point-in-time membership calendar is best-effort: authoritative (NSE-published) for "
+        "1998-2020, approximated from periodic snapshot diffs for 2020-2026. ~25% of historical "
+        "constituent names could not be resolved to a live ticker -- those are almost entirely "
+        "companies that were delisted, merged, or liquidated, with no tradable price series "
+        "available anywhere. See build_membership_calendar.py for details."
+    )
