@@ -2278,12 +2278,13 @@ else:
             f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
             f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
         )
-        # Open positions (after the latest completed rebalance) first, newest
-        # entry first within each group -- otherwise long-held survivors with
-        # old entry dates sort far below the recent entrants.
+        # Latest entry first, then oldest. Open positions only break ties on
+        # the same date (so the table reads strictly newest -> oldest instead
+        # of jumping back to recent dates after the open-position block).
         display_log = (
             trade_log.assign(_is_open=trade_log["status"] == "open")
-            .sort_values(["_is_open", "entry_date"], ascending=[False, False])
+            .sort_values(["entry_date", "_is_open", "symbol"],
+                         ascending=[False, False, True])
             .drop(columns="_is_open")
         )
         # Rank columns come from the rankings run_backtest already computed:
