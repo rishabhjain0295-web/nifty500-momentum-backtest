@@ -361,20 +361,32 @@ class SnapTradeClient:
                 continue
             sym = _norm_symbol(inst.get("raw_symbol") or inst.get("symbol") or row.get("symbol"))
             units = _f(row.get("units"))
-            if not sym or units is None or units < 1:  # whole-share strategy; skip fractional crumbs
+            if not sym or units is None or units <= 0:
                 continue
-            cost = _f(row.get("cost_basis"))
-            avg = (cost / units) if (cost is not None and units > 0) else None
+            # SnapTrade positions report FRACTIONAL units (e.g. 5.4531) and
+            # a PER-UNIT cost_basis (~price level, verified live: BDT
+            # units 5.9309 @ price 84.93, cost_basis 80.83). Keep exact
+            # units for valuation (whole-share truncation understated the
+            # account total by every fractional remainder) while `qty`
+            # stays whole shares for order diffs. Fractional-only
+            # positions (<1 unit) are kept with qty=0 so display totals
+            # match the broker; order diffs treat them as 0 held.
+            avg = _f(row.get("cost_basis"))
             close = _f(row.get("price"))
             prev = out.get(sym)
             qty_i = int(units)
             if prev is None:
-                out[sym] = Holding(sym, qty_i, avg, close_price=close)
+                out[sym] = Holding(sym, qty_i, avg, close_price=close,
+                                   units=float(units))
             else:
                 _tq = prev.qty + qty_i
-                _avg = ((prev.avg_price * prev.qty + avg * units) / _tq
-                        if (prev.avg_price and avg) else (prev.avg_price or avg))
-                out[sym] = Holding(sym, _tq, _avg, close_price=close or prev.close_price)
+                _tu = (prev.units if prev.units is not None else float(prev.qty)) + float(units)
+                _avg = ((prev.avg_price * (prev.units if prev.units is not None else prev.qty)
+                         + avg * units) / _tu
+                        if (prev.avg_price and avg and _tu > 0) else (prev.avg_price or avg))
+                out[sym] = Holding(sym, _tq, _avg,
+                                   close_price=close or prev.close_price,
+                                   units=_tu)
         return apply_do_not_trade(out)
 
     def _find_buying_power(self, obj) -> float | None:

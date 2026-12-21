@@ -38,6 +38,12 @@ class Holding:
     # pricing fallback for held names outside a strategy's local dataset
     # (e.g. LIQUIDBEES, recent listings) -- never for target sizing.
     close_price: float | None = None
+    # Exact broker-reported units incl. fractional shares (SnapTrade
+    # positions report e.g. 5.4531 units), when the broker carries them.
+    # `qty` above stays the whole-share count used for order diffs;
+    # `units` is for valuation/display so totals match the broker
+    # (qty x price understates by every fractional remainder).
+    units: float | None = None
 
 
 @dataclass

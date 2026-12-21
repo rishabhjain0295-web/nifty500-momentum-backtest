@@ -1205,7 +1205,11 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
             try:
                 _holdings = client.get_holdings()
                 _excluded = {s for s, h in _holdings.items() if getattr(h, "do_not_trade", False)}
-                current = {s: h.qty for s, h in _holdings.items() if s not in _excluded}
+                # Exact units (incl. fractional) for the holdings VALUE /
+                # P&L sizing base; build_order_list int-truncates held qty
+                # for the whole-share order diffs themselves.
+                current = {s: (h.units if getattr(h, "units", None) is not None else h.qty)
+                           for s, h in _holdings.items() if s not in _excluded}
                 all_syms = sorted(set(target) | set(current))
                 live_q = client.get_quotes(all_syms)
                 close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
@@ -2971,15 +2975,19 @@ with tab_portfolio:
         _brows = []
         for _sym, _h in _broker_holdings.items():
             _px = _h.close_price if _h.close_price else None
-            _mv = (_px * _h.qty) if _px else None
+            # Exact units (incl. fractional) for valuation so the total
+            # matches the broker; whole-share qty understates by every
+            # fractional remainder (SnapTrade/Wealthsimple).
+            _uq = _h.units if getattr(_h, "units", None) is not None else _h.qty
+            _mv = (_px * _uq) if _px else None
             _r = rank_info.get(str(_sym), {})
             _brows.append({
                 "Symbol": _sym,
-                "Qty": _h.qty,
+                "Qty": _uq,
                 "Avg cost": _h.avg_price,
                 "Last price": _px,
                 "Market value": _mv,
-                "P&L vs avg": ((_mv - _h.avg_price * _h.qty)
+                "P&L vs avg": ((_mv - _h.avg_price * _uq)
                                if (_mv is not None and _h.avg_price) else None),
                 "Rank": _r.get("rank"),
                 "Zone": _r.get("zone", ""),
@@ -3013,7 +3021,9 @@ with tab_portfolio:
             _bdf.style.format({
                 "Avg cost": f"{_ccy} {{:,.2f}}", "Last price": f"{_ccy} {{:,.2f}}",
                 "Market value": f"{_ccy} {{:,.0f}}", "P&L vs avg": f"{_ccy} {{:,.0f}}",
-                "Weight %": "{:.2f}%", "Qty": "{:,}",
+                "Weight %": "{:.2f}%",
+                "Qty": lambda v: ("" if pd.isna(v) else
+                                  f"{float(v):,.4f}".rstrip("0").rstrip(".")),
                 "Rank": lambda v: "" if pd.isna(v) else f"{int(v)}",
             }, na_rep="—"),
             hide_index=True, height=340, width="stretch",

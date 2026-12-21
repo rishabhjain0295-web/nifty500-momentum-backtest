@@ -284,10 +284,13 @@ _rows = []
 for _sym in sorted(holdings):
     _h = holdings[_sym]
     _px = _quotes.get(_sym) or _h.close_price
-    _mv = (_px * _h.qty) if _px else None
-    _pnl = (_mv - _h.avg_price * _h.qty) if (_mv is not None and _h.avg_price) else None
+    # Exact units (incl. fractional, SnapTrade) so market value/total
+    # match the broker; whole-share qty understates by fractional parts.
+    _uq = _h.units if getattr(_h, "units", None) is not None else _h.qty
+    _mv = (_px * _uq) if _px else None
+    _pnl = (_mv - _h.avg_price * _uq) if (_mv is not None and _h.avg_price) else None
     _rows.append({
-        "Symbol": _sym, "Qty": _h.qty,
+        "Symbol": _sym, "Qty": _uq,
         "Avg cost": _h.avg_price, "Last price": _px,
         "Market value": _mv, "P&L vs avg": _pnl,
         "Do not trade": bool(getattr(_h, "do_not_trade", False)),
