@@ -1236,7 +1236,9 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                 # for the whole-share order diffs themselves.
                 current = {s: (h.units if getattr(h, "units", None) is not None else h.qty)
                            for s, h in _holdings.items() if s not in _excluded}
-                all_syms = sorted(set(target) | set(current))
+                _all_units = {s: (h.units if getattr(h, "units", None) is not None else h.qty)
+                              for s, h in _holdings.items()}
+                all_syms = sorted(set(target) | set(_all_units))
                 live_q = client.get_quotes(all_syms)
                 close_wide = load_wide_daily_field("Close", stocks_dir_for_universe(universe_label))
                 last_c = close_wide.ffill().iloc[-1].dropna().to_dict()
@@ -1248,10 +1250,18 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                         p = h.close_price if h is not None else None
                     if p:
                         prices[s] = float(p)
-                _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+                # Sizing base = TOTAL value of all broker holdings (exact
+                # units x preview prices, incl. do-not-trade names) -- the
+                # same total Current holdings shows. Do-not-trade names
+                # are still excluded from the order diffs themselves;
+                # their value counts in the base the slices are cut from.
+                _total_holdings_value = sum(
+                    prices[s] * q for s, q in _all_units.items() if s in prices)
+                _tradeable_value = sum(prices[s] * q for s, q in current.items() if s in prices)
+                _holdings_value = _total_holdings_value if _total_holdings_value > 0 else _tradeable_value
                 _unrealised_pnl = sum(
                     (prices[s] - float(_holdings[s].avg_price)) * q
-                    for s, q in current.items()
+                    for s, q in _all_units.items()
                     if s in prices and _holdings.get(s) is not None and _holdings[s].avg_price)
                 if _holdings_value <= 0:
                     st.warning("No priced holdings to size buys from — this preview sizes orders "
