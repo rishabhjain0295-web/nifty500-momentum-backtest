@@ -264,14 +264,24 @@ def holdings_to_orders_view(all_holdings: dict, excluded: set[str], target: list
     rows: list[dict[str, object]] = []
     for sym in sorted(set(all_holdings) | target_set):
         h = all_holdings.get(sym)
-        cur_qty = int(h.qty) if h is not None else 0
+        # Exact fractional units when the broker reports them (SnapTrade);
+        # whole-share qty otherwise (Kotak). Display-only: order qtys in
+        # the preview already carry the fractional amounts for Canada.
+        cur_qty = (float(h.units) if getattr(h, "units", None) is not None
+                   else int(h.qty)) if h is not None else 0
         o = by_symbol.get(sym)
         tagged = sym in excluded
         in_target = sym in target_set
         if o is not None:
-            tgt_qty = cur_qty + (int(o.qty) if o.side == "BUY" else -int(o.qty))
+            _oq = float(o.qty)
+            _oq_disp = int(_oq) if _oq.is_integer() else round(_oq, 4)
+            tgt_qty = cur_qty + (_oq_disp if o.side == "BUY" else -_oq_disp)
+            if isinstance(tgt_qty, float):
+                tgt_qty = round(tgt_qty, 4)
+                if tgt_qty.is_integer():
+                    tgt_qty = int(tgt_qty)
             action = str(o.side)
-            order_qty = int(o.qty)
+            order_qty = _oq_disp
             est_price = (f"{ccy} {float(o.est_price):,.2f}"
                          if float(o.est_price or 0) > 0 else "unknown")
             est_value = (f"{ccy} {float(o.est_value):,.0f}"
@@ -1246,9 +1256,11 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                 if _holdings_value <= 0:
                     st.warning("No priced holdings to size buys from — this preview sizes orders "
                                "from holdings value only and does not use available cash.")
+                # Wealthsimple supports fractional orders (incl. limit), so
+                # size Canada rebalances in exact fractional units.
                 _built_orders, _unpriced_targets = build_order_list(
                     target, current, prices, float(_holdings_value), return_unpriced=True,
-                    excluded_symbols=_excluded)
+                    excluded_symbols=_excluded, fractional=True)
                 if _unpriced_targets:
                     st.warning(f"No reference price for target symbols (excluded from orders): {_unpriced_targets}")
                 _unpriced_exits = sorted(s for s in current if s not in target and s not in prices)
@@ -1337,7 +1349,7 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
         import time as _time
         def _uniq_tag_snap(r):
             return f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}"
-        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty), tag=_uniq_tag_snap(r))
+        _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=float(r.qty), tag=_uniq_tag_snap(r))
                  for r in orders.itertuples()]
         with st.spinner("Placing sells first; buys follow only after sell fills confirm..."):
             _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
@@ -1347,13 +1359,17 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
             else:
                 _exec = client.place_rebalance_orders(
                     _reqs, use_limit_touch=False, reference_prices=_ref)
+        def _fmt_qty(q) -> str:
+            q = float(q)
+            return f"{int(q):,}" if q.is_integer() else f"{q:,.4f}".rstrip("0").rstrip(".")
+
         results = []
         for res in _exec:
             r = res.request
-            results.append({"symbol": r.symbol, "side": r.side, "qty": int(r.qty),
+            results.append({"symbol": r.symbol, "side": r.side, "qty": float(r.qty),
                             "price": r.price, "ok": res.ok,
                             "order_id": res.order_id or "", "message": res.message})
-            st.write(f"{r.side} {r.symbol} x{int(r.qty)}"
+            st.write(f"{r.side} {r.symbol} x{_fmt_qty(r.qty)}"
                      f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
                      f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results

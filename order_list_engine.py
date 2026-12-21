@@ -32,6 +32,7 @@ def build_order_list(
     *,
     return_unpriced: bool = False,
     excluded_symbols: set[str] | frozenset[str] | None = None,
+    fractional: bool = False,
 ) -> pd.DataFrame | tuple[pd.DataFrame, list[str]]:
     """One row per required market order to go from current -> target.
 
@@ -57,6 +58,12 @@ def build_order_list(
     for them and their held quantity never offsets a target buy. If a
     tagged symbol is in the target, it is dropped from the target too
     (target slices are computed over the remaining priced targets).
+
+    `fractional=True` (Wealthsimple-via-SnapTrade only): sizes target
+    quantities as exact fractions (target_value / price, rounded to 4dp
+    like broker-reported units) and diffs against exact fractional units
+    held, instead of whole-share floors. Whole-share mode remains the
+    default for every other broker.
     """
     cols = ["symbol", "trading_symbol", "side", "qty",
             "est_price", "est_value", "weightage_pct", "reason"]
@@ -89,13 +96,15 @@ def build_order_list(
     priced_set = set(priced_targets)
     rows = []
     for sym in sorted(target_set | held_set):
-        held = int(current_holdings.get(sym, 0))
+        held = (round(float(current_holdings.get(sym, 0) or 0), 4) if fractional
+                else int(current_holdings.get(sym, 0)))
         raw_price = price_by_symbol.get(sym)
         has_price = bool(raw_price and float(raw_price) > 0)
         if sym in priced_set:
             price = float(raw_price)  # type: ignore[arg-type]
-            target_qty = int(per_name_value // price)
-            delta = target_qty - held
+            target_qty = (round(per_name_value / price, 4) if fractional
+                          else int(per_name_value // price))
+            delta = round(target_qty - held, 4) if fractional else target_qty - held
             if delta == 0:
                 continue
             side = "BUY" if delta > 0 else "SELL"
@@ -130,7 +139,8 @@ def build_order_list(
                 reason = "EXIT-UNPRICED"
                 est_price, est_value = 0.0, 0.0
         if sym in priced_set:
-            _tq = int(per_name_value // float(raw_price))  # type: ignore[arg-type]
+            _tq = (round(per_name_value / float(raw_price), 4) if fractional
+                   else int(per_name_value // float(raw_price)))  # type: ignore[arg-type]
             weightage_pct = round(_tq * float(raw_price) / capital * 100.0, 2) if capital else 0.0
         else:
             weightage_pct = 0.0  # full exit (or unpriced exit): target weight zero

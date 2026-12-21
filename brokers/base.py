@@ -60,7 +60,8 @@ class Quote:
 class OrderRequest:
     symbol: str                 # bare symbol, e.g. "RELIANCE"
     side: str                   # "BUY" | "SELL"
-    qty: int
+    qty: float                  # whole shares, or fractional units where the
+                                # broker supports them (SnapTrade/Wealthsimple)
     exch: str = "nse_cm"        # broker-neutral segment codes; IN adapters map as needed
     product: str = "CNC"
     order_type: str = "MKT"     # "MKT" | "L" (limit; price required)

@@ -533,12 +533,18 @@ class SnapTradeClient:
         if not account_id:
             return OrderResult(req, False, None,
                                "no SnapTrade account connected -- link Wealthsimple in the Connection Portal first")
+        _units = round(float(req.qty), 4)
+        if _units <= 0:
+            return OrderResult(req, False, None,
+                               f"qty must be positive (got {req.qty!r}) -- order NOT sent")
         body: dict = {
             "account_id": str(account_id),
             "action": "BUY" if req.side == "BUY" else "SELL",
             "order_type": "Limit" if req.order_type == "L" else "Market",
             "time_in_force": "Day",
-            "units": int(req.qty),
+            # Wealthsimple supports fractional units (incl. limit orders);
+            # send whole numbers as ints, fractions at 4dp broker precision.
+            "units": int(_units) if float(_units).is_integer() else _units,
             "client_order_id": str(uuid.uuid4()),
         }
         if sec and sec.get("universal_symbol_id"):
@@ -622,7 +628,7 @@ class SnapTradeClient:
             price = (math.ceil(touch / tick - 1e-9) * tick if req.side == "BUY"
                      else math.floor(touch / tick + 1e-9) * tick)
             price = round(price, 2)
-            _buy_cost = price * int(req.qty) if req.side == "BUY" else 0.0
+            _buy_cost = price * float(req.qty) if req.side == "BUY" else 0.0
             if cost_budget_state is not None and req.side == "BUY":
                 _remaining = float(cost_budget_state.get("remaining", 0.0))
                 if _buy_cost > _remaining + 1e-9:
@@ -685,10 +691,10 @@ class SnapTradeClient:
 
     def _wait_for_sell_fills(self, sell_results, timeout_s: float = 60.0,
                              poll_s: float = 2.0) -> dict[str, dict]:
-        wanted: dict[str, int] = {}
+        wanted: dict[str, float] = {}
         for res in sell_results:
             if res.ok and res.order_id:
-                wanted[str(res.order_id)] = int(res.request.qty)
+                wanted[str(res.order_id)] = float(res.request.qty)
         status: dict[str, dict] = {
             oid: {"qty": q, "filled_qty": 0, "avg_price": None, "status": "pending", "settled": False}
             for oid, q in wanted.items()}
@@ -712,10 +718,10 @@ class SnapTradeClient:
                 if not row:
                     all_settled = False
                     continue
-                filled = int(_f(row.get("filled_quantity")) or 0)
+                filled = float(_f(row.get("filled_quantity")) or 0)
                 avg = _f(row.get("execution_price"))
                 ordst = str(row.get("status") or "").lower()
-                settled = filled >= qty or any(
+                settled = filled >= qty - 1e-9 or any(
                     w in ordst for w in ("reject", "cancel", "expir", "execut", "complete", "closed", "filled"))
                 status[oid].update(filled_qty=filled, avg_price=avg,
                                    status=ordst or "unknown", settled=settled)
@@ -764,7 +770,7 @@ class SnapTradeClient:
                     if not _est:
                         _est = (reference_prices or {}).get(req.symbol)
                     if _est:
-                        _est_cost = float(_est) * int(req.qty)
+                        _est_cost = float(_est) * float(req.qty)
                         _remaining = float(budget_state.get("remaining", 0.0))
                         if _est_cost > _remaining + 1e-9:
                             out.append(OrderResult(
@@ -794,13 +800,13 @@ class SnapTradeClient:
                                f"{_avg} ({st['status']})").strip(" |")
         fully_filled = all(
             res.ok and res.order_id
-            and fill_status.get(str(res.order_id), {}).get("filled_qty", 0) >= int(res.request.qty)
+            and fill_status.get(str(res.order_id), {}).get("filled_qty", 0) >= float(res.request.qty) - 1e-9
             for res in sell_results)
         results: list[OrderResult] = list(sell_results)
         if sells and not fully_filled:
             _filled_n = sum(1 for res in sell_results
                             if fill_status.get(str(res.order_id or ""), {}).get("filled_qty", 0)
-                            >= int(res.request.qty))
+                            >= float(res.request.qty) - 1e-9)
             for req in buys:
                 results.append(OrderResult(
                     req, False, None,
@@ -817,7 +823,7 @@ class SnapTradeClient:
                 _avg = (_st.get("avg_price") or res.request.price
                         or (reference_prices or {}).get(res.request.symbol))
                 if _avg and _st.get("filled_qty"):
-                    _proceeds += int(_st["filled_qty"]) * float(_avg)
+                    _proceeds += float(_st["filled_qty"]) * float(_avg)
             if _proceeds > 0:
                 _budget_state = {"remaining": float(_proceeds), "spent": 0.0,
                                  "proceeds": float(_proceeds)}

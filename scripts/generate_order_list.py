@@ -120,7 +120,9 @@ def main() -> None:
         if getattr(args, "exclude", None):
             _excluded |= {s.strip().upper() for s in args.exclude.split(",") if s.strip()}
         _tagged_held = sorted(s for s in current_holdings if s.strip().upper() in _excluded)
-        current = {s: h.qty for s, h in current_holdings.items() if s.strip().upper() not in _excluded}
+        _fractional = getattr(broker, "name", "") == "snaptrade"
+        current = {s: (h.units if _fractional and getattr(h, "units", None) is not None else h.qty)
+                   for s, h in current_holdings.items() if s.strip().upper() not in _excluded}
         if _tagged_held:
             print(f"Do-not-trade (excluded from orders): {_tagged_held}")
         all_syms = sorted(set(target) | set(current))
@@ -145,7 +147,7 @@ def main() -> None:
                   "only exit sells (if any) will be generated.")
         orders, unpriced_targets = build_order_list(
             target, current, prices, _sizing_capital, return_unpriced=True,
-            excluded_symbols=_excluded)  # type: ignore[arg-type]
+            excluded_symbols=_excluded, fractional=_fractional)  # type: ignore[arg-type]
         _unpriced_exits = sorted(s for s in current
                                  if s not in target and s not in prices)
         if unpriced_targets:
@@ -170,7 +172,8 @@ def main() -> None:
             import time as _time
             # Kotak ig/tag is a client order id: must be unique per order
             # within a session (reuse -> stCode 32, verified live).
-            _reqs = [OrderRequest(symbol=r.symbol, side=r.side, qty=int(r.qty),
+            _reqs = [OrderRequest(symbol=r.symbol, side=r.side,
+                                  qty=(float(r.qty) if _fractional else int(r.qty)),
                                   tag=f"trador-{r.symbol.lower()}-{r.side.lower()[0]}-{_time.time_ns()}")
                      for r in orders.itertuples()]
             # Two-phase rebalance: sells first, wait for fills/proceeds
