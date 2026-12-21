@@ -2357,13 +2357,28 @@ with tab_trades:
                 f"**{n_closed} closed** trades (realized P&L: {_ccy} {realized_pnl:,.0f})  |  "
                 f"**{n_open} open** positions (unrealized P&L: {_ccy} {unrealized_pnl:,.0f})"
             )
-            # Open positions (after the latest completed rebalance) first, newest
-            # entry first within each group -- otherwise long-held survivors with
-            # old entry dates sort far below the recent entrants.
+            # Open positions first, ordered by their CURRENT rank (rank 1 =
+            # top of the Portfolio-tab stock ranker, same rankings_history
+            # the backtest computed -- so the first rows here are exactly
+            # the ranker's top 10, in ranker order). Opens with no current
+            # rank (e.g. GOLD regime) go last in the open block. Closed
+            # trades then follow newest -> oldest, unaffected by rank.
+            _is_open_s = trade_log["status"] == "open"
+            _cur_rank = trade_log["symbol"].map(
+                lambda s: rank_info.get(str(s), {}).get("rank"))
             display_log = (
-                trade_log.assign(_is_open=trade_log["status"] == "open")
-                .sort_values(["_is_open", "entry_date"], ascending=[False, False])
-                .drop(columns="_is_open")
+                trade_log.assign(
+                    _is_open=_is_open_s,
+                    _open_rank=np.where(_is_open_s, _cur_rank, np.nan),
+                )
+                .assign(_open_rank=lambda d: d["_open_rank"].fillna(1e9))
+                .sort_values(["_is_open", "_open_rank", "entry_date", "symbol"],
+                             ascending=[False, True, False, True])
+                .drop(columns=["_is_open", "_open_rank"])
+            )
+            st.caption(
+                "Open positions first, in current-rank order (matching the Portfolio "
+                "tab ranker's top rows); closed trades follow newest → oldest."
             )
             st.dataframe(
                 display_log.style.format({
@@ -2374,7 +2389,7 @@ with tab_trades:
             )
             st.download_button(
                 "Download all trades as CSV",
-                trade_log.to_csv(index=False).encode("utf-8"),
+                display_log.to_csv(index=False).encode("utf-8"),
                 file_name="all_trades.csv",
                 mime="text/csv",
             )
@@ -2412,7 +2427,9 @@ with tab_portfolio:
         st.caption(
             "Full live ranking of the selected universe's current constituents, using the "
             "SAME sidebar filters as the backtest (frequency, lookback, skip, min price, "
-            "ranking method and all data filters). Background: green BUY, amber HOLD "
+            "ranking method and all data filters). The latest view reuses the backtest's "
+            "own last-rebalance ranking, so its top rows are exactly the open positions "
+            "in All trades / Current holdings. Background: green BUY, amber HOLD "
             "(switch-in candidates), red SELL beyond the hold zone."
         )
         rank_c1, rank_c2, rank_c3 = st.columns([1, 1, 1])
@@ -2450,22 +2467,38 @@ with tab_portfolio:
             as_of_date = _rank_prices.index.max() if len(_rank_prices) else None
 
         if as_of_date is not None:
-            ranked = compute_momentum_ranking(
-                _rank_prices, None, as_of_date, lookback_months, skip_months, min_price,
-                allowed_symbols,
-                max_volatility_pct=max_volatility_pct, use_risk_adjusted=use_risk_adjusted,
-                max_trailing_return_pct=max_trailing_return_pct,
-                daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
-                max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
-                debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
-            )
+            # Latest view reuses the ranking run_backtest ALREADY computed at
+            # the last rebalance (same membership/filter eligibility), so
+            # this table's top N is exactly the open positions shown first
+            # in All trades and in Current holdings below -- no second,
+            # potentially divergent ranking. A historical date that lands
+            # on a backtest rebalance reuses that entry too; other dates
+            # fall through to a fresh compute (with membership, like the
+            # backtest, instead of the old ranker's unfiltered snapshot).
+            _rank_by_date = dict(rankings_history)
+            if as_of_date in _rank_by_date:
+                ranked = _rank_by_date[as_of_date]
+            elif custom_as_of_date is None and rankings_history:
+                as_of_date, ranked = rankings_history[-1]
+            else:
+                ranked = None
             _fell_back = False
+            if ranked is None:
+                ranked = compute_momentum_ranking(
+                    _rank_prices, membership, as_of_date, lookback_months, skip_months, min_price,
+                    allowed_symbols,
+                    max_volatility_pct=max_volatility_pct, use_risk_adjusted=use_risk_adjusted,
+                    max_trailing_return_pct=max_trailing_return_pct,
+                    daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
+                    max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
+                    debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
+                )
             if custom_as_of_date is None and (ranked is None or ranked.empty) and len(_rank_prices.index) > 1:
                 # Sparse latest period (symbols refresh independently) -- retry
                 # the last few completed periods, as the old ranker page did.
                 for _fb in reversed(_rank_prices.index[:-1][-3:]):
                     _cand = compute_momentum_ranking(
-                        _rank_prices, None, _fb, lookback_months, skip_months, min_price,
+                        _rank_prices, membership, _fb, lookback_months, skip_months, min_price,
                         allowed_symbols,
                         max_volatility_pct=max_volatility_pct, use_risk_adjusted=use_risk_adjusted,
                         max_trailing_return_pct=max_trailing_return_pct,

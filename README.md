@@ -83,8 +83,9 @@ The Universe selector on the Backtest and SIP Simulator pages also offers the
 two US counterparts to this app's two headline Indian universes, paired by size, plus the
 Canadian broad-market equivalent of the S&P 500. The Backtest page is split into four
 tabs: **Performance** (default — KPIs, equity curve, drawdown, year-wise returns),
-**All trades** (the original plain trade blotter: open positions first, then closed
-newest → oldest), **Portfolio** (the full live momentum ranker — Rank, Symbol, Company
+**All trades** (the original plain trade blotter: open positions first, in current-rank
+order matching the ranker's top rows, then closed newest → oldest), **Portfolio** (the
+full live momentum ranker — Rank, Symbol, Company
 Name, Industry, TrailingReturn/RiskAdjustedScore, Volatility, LastPrice and BUY/HOLD/SELL
 zone — plus Current holdings with Rank/Zone), and **Data coverage**. **Place orders** and
 **Refresh price data to latest** sit above the tabs as strategy actions; the order dialog
