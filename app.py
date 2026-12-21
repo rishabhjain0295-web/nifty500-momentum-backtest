@@ -2706,6 +2706,262 @@ with tab_portfolio:
     # table below is the fallback when no broker is connected (US
     # universes never connect), and after a fetch failure.
     _broker_holdings, _broker_label, _broker_err = _connected_broker_holdings(universe_label)
+    # --- Broker connection / account sync (moved here from Broker Holdings) --
+    # Connected: SnapTrade account selector + Refresh + Disconnect. Not
+    # connected: the same connect forms the Broker Holdings page uses
+    # (Kotak credentials form / SnapTrade Save & Connect), so live holdings
+    # can be synced right here without leaving the Backtest page. The
+    # Broker Holdings page and the Place-orders dialogs share the same
+    # session_state clients and saved creds, so connecting in any of them
+    # counts here.
+    if not is_us_universe(universe_label):
+        _port_is_ca = is_ca_universe(universe_label)
+        _port_client_key = "snap_client" if _port_is_ca else "kotak_client"
+        _port_client = st.session_state.get(_port_client_key)
+        if _port_client is not None:
+            _pc1, _pc2, _pc3 = st.columns([2, 1, 1])
+            with _pc1:
+                if _port_is_ca:
+                    try:
+                        _port_accounts = _port_client.get_accounts()
+                    except Exception as _pae:
+                        _port_accounts = []
+                        st.caption(f"Could not list accounts: {_pae}")
+                    if _port_accounts:
+                        _port_labels: dict[str, str] = {}
+                        for _pa in _port_accounts:
+                            _pl = _port_client.account_label(_pa)
+                            _pb, _pn = _pl, 2
+                            while _pl in _port_labels:
+                                _pl = f"{_pb} ({_pn})"
+                                _pn += 1
+                            _port_labels[_pl] = str(_pa.get("id"))
+                        _port_cur = next(
+                            (k for k, v in _port_labels.items()
+                             if v == str(_port_client._resolve_account_id())),
+                            list(_port_labels)[0])
+                        _port_picked = st.selectbox(
+                            "Broker account", list(_port_labels),
+                            index=list(_port_labels).index(_port_cur),
+                            key="port_snap_account_select")
+                        if _port_labels[_port_picked] != str(_port_client._resolve_account_id()):
+                            _port_client.account_id = _port_labels[_port_picked]
+                            try:
+                                _port_client._accounts_cache = None
+                            except Exception:
+                                pass
+                            try:
+                                from brokers.snaptrade import save_creds_cache as _port_snap_save
+                                _merged = {**(st.session_state.get("snap_creds") or {}),
+                                           "ST_ACCOUNT_ID": _port_client.account_id}
+                                st.session_state["snap_creds"] = _merged
+                                _port_snap_save(_merged)
+                            except Exception:
+                                pass
+                            st.session_state.pop("snap_preview", None)
+                            st.session_state.pop("current_holdings_broker_cache", None)
+                            st.rerun()
+                    else:
+                        st.caption("Connected, but no brokerage account is linked yet — "
+                                   "link Wealthsimple via the SnapTrade portal/dashboard "
+                                   "(Place orders dialog), then Refresh.")
+                else:
+                    st.caption("**Kotak Neo** demat account")
+            with _pc2:
+                if st.button("🔄 Sync holdings", key="refresh_broker_holdings_btn",
+                             width="stretch",
+                             help="Re-fetch live holdings from the broker now "
+                                  "(otherwise refreshed at most every 60s)."):
+                    st.session_state.pop("current_holdings_broker_cache", None)
+                    st.rerun()
+            with _pc3:
+                if st.button("Disconnect", key="port_disconnect_btn", width="stretch"):
+                    try:
+                        _port_client.logout()
+                    except Exception:
+                        pass
+                    st.session_state.pop(_port_client_key, None)
+                    st.session_state.pop("current_holdings_broker_cache", None)
+                    st.session_state.pop("snap_preview", None)
+                    st.session_state.pop("kotak_preview", None)
+                    st.rerun()
+        else:
+            with st.container(border=True):
+                st.markdown("**Connect broker — sync live holdings & account**")
+                if st.session_state.get("port_broker_auth_error"):
+                    st.error(st.session_state.pop("port_broker_auth_error"))
+                if _port_is_ca:
+                    from brokers.snaptrade import DASHBOARD_URL as _PORT_DASH_URL
+                    from brokers.snaptrade import load_creds_cache as _port_snap_load
+                    from brokers.snaptrade import save_creds_cache as _port_snap_save2
+                    _port_disk = _port_snap_load()
+                    _port_mode_def = ("Commercial API Key"
+                                      if str(_port_disk.get("ST_MODE") or "").lower() == "commercial"
+                                      else "Personal API Key")
+                    st.session_state.setdefault("port_snap_mode_input", _port_mode_def)
+                    _port_mode = st.selectbox(
+                        "SnapTrade auth mode", ["Personal API Key", "Commercial API Key"],
+                        key="port_snap_mode_input")
+                    _port_comm = _port_mode.startswith("Commercial")
+                    _port_cid = st.text_input(
+                        "Client ID", value=str(_port_disk.get("ST_CLIENT_ID") or ""),
+                        key="port_snap_client_id")
+                    _port_ckey = st.text_input(
+                        "Consumer Key", value=str(_port_disk.get("ST_CONSUMER_KEY") or ""),
+                        type="password", key="port_snap_consumer_key")
+                    _port_uid = _port_usecret = None
+                    if _port_comm:
+                        _port_uid = st.text_input(
+                            "SnapTrade User ID",
+                            value=str(_port_disk.get("ST_USER_ID") or "trador-canada"),
+                            key="port_snap_user_id")
+                        _port_usecret = st.text_input(
+                            "User Secret",
+                            value=str(_port_disk.get("ST_USER_SECRET") or ""),
+                            type="password", key="port_snap_user_secret")
+                    _port_acct = st.text_input(
+                        "Account ID (optional)",
+                        value=str(_port_disk.get("ST_ACCOUNT_ID") or ""),
+                        key="port_snap_account_id")
+
+                    def _port_collect_snap() -> dict:
+                        return {"ST_MODE": "commercial" if _port_comm else "personal",
+                                "ST_CLIENT_ID": _port_cid.strip(),
+                                "ST_CONSUMER_KEY": _port_ckey,
+                                "ST_USER_ID": (_port_uid or "").strip(),
+                                "ST_USER_SECRET": (_port_usecret or ""),
+                                "ST_ACCOUNT_ID": _port_acct.strip()}
+
+                    _pb1, _pb2, _pb3 = st.columns(3)
+                    with _pb1:
+                        if st.button("Save & Connect to SnapTrade",
+                                     key="port_snap_save_btn", width="stretch"):
+                            _entered = _port_collect_snap()
+                            st.session_state["snap_creds"] = _entered
+                            _port_snap_save2(_entered)
+                            try:
+                                _c = get_broker(
+                                    "snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                    consumer_key=_entered["ST_CONSUMER_KEY"],
+                                    user_id=_entered["ST_USER_ID"] or None,
+                                    user_secret=_entered["ST_USER_SECRET"] or None,
+                                    account_id=_entered["ST_ACCOUNT_ID"] or None,
+                                    mode=_entered["ST_MODE"])
+                                _c.connect()
+                                st.session_state["snap_client"] = _c
+                                st.session_state.pop("snap_preview", None)
+                                st.session_state.pop("current_holdings_broker_cache", None)
+                                if not _c.get_accounts():
+                                    st.session_state["port_broker_auth_error"] = (
+                                        "Connected to SnapTrade, but no brokerage account is "
+                                        "linked yet — connect Wealthsimple via the "
+                                        "portal/dashboard, then Sync holdings.")
+                                st.rerun()
+                            except Exception as _ce:
+                                st.session_state["port_broker_auth_error"] = f"Connect failed: {_ce}"
+                                st.rerun()
+                    with _pb2:
+                        if _port_comm and st.button(
+                                "Register SnapTrade user", key="port_snap_register_btn",
+                                width="stretch"):
+                            _entered = _port_collect_snap()
+                            _port_snap_save2(_entered)
+                            try:
+                                _c = get_broker(
+                                    "snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                    consumer_key=_entered["ST_CONSUMER_KEY"],
+                                    mode="commercial")
+                                _secret = _c.register_user(
+                                    _entered["ST_USER_ID"] or "trador-canada")
+                                st.session_state["port_snap_user_secret"] = _secret
+                                _port_snap_save2({**_entered, "ST_USER_SECRET": _secret,
+                                                  "ST_USER_ID": _c.user_id})
+                                st.success("SnapTrade user registered — secret saved. "
+                                           "Now open the portal and connect Wealthsimple.")
+                            except Exception as _re:
+                                st.error(f"Register failed: {_re}")
+                    with _pb3:
+                        if st.button("Connect Wealthsimple (portal)",
+                                     key="port_snap_portal_btn", width="stretch"):
+                            if _port_comm:
+                                _entered = _port_collect_snap()
+                                try:
+                                    _c = get_broker(
+                                        "snaptrade", client_id=_entered["ST_CLIENT_ID"],
+                                        consumer_key=_entered["ST_CONSUMER_KEY"],
+                                        user_id=_entered["ST_USER_ID"] or None,
+                                        user_secret=_entered["ST_USER_SECRET"] or None,
+                                        mode="commercial")
+                                    st.link_button(
+                                        "Open SnapTrade Connection Portal (5 min)",
+                                        _c.login_portal_url(), key="port_snap_portal_link",
+                                        width="stretch")
+                                except Exception as _pe:
+                                    st.error(f"Portal link failed: {_pe}")
+                            else:
+                                st.link_button("Open SnapTrade Dashboard", _PORT_DASH_URL,
+                                               key="port_snap_dash_link", width="stretch")
+                    st.caption("Personal mode: connect Wealthsimple in the SnapTrade "
+                               "dashboard first, then Save & Connect. The account "
+                               "selector above appears once connected.")
+                else:
+                    from brokers.kotak_neo import load_creds_cache as _port_k_load
+                    _port_kdisk = _port_k_load()
+                    _port_ksaved = {**_port_kdisk,
+                                    **(st.session_state.get("kotak_creds") or {})}
+
+                    def _port_kprefill(k):
+                        return str(_port_ksaved.get(k) or "")
+
+                    with st.form("port_kotak_connect_form"):
+                        _pk1, _pk2 = st.columns(2)
+                        with _pk1:
+                            _pconsumer = st.text_input(
+                                "Consumer key (access token)", type="password",
+                                key="port_kotak_consumer_key",
+                                value=_port_kprefill("NEO_CONSUMER_KEY"))
+                            _pmpin = st.text_input(
+                                "MPIN (6-digit trading PIN)", type="password",
+                                key="port_kotak_mpin",
+                                value=_port_kprefill("NEO_MPIN"))
+                        with _pk2:
+                            _pucc = st.text_input(
+                                "UCC / client code", key="port_kotak_ucc",
+                                value=_port_kprefill("NEO_UCC"))
+                            _pmobile = st.text_input(
+                                "Registered mobile (+91...)", key="port_kotak_mobile",
+                                value=_port_kprefill("NEO_MOBILE_NUMBER"))
+                        _ptotp = st.text_input(
+                            "TOTP secret seed", type="password", key="port_kotak_totp_seed",
+                            value=_port_kprefill("NEO_TOTP_SEED"),
+                            help="The Authenticator SETUP key (not the rotating 6-digit code).")
+                        _psubmitted = st.form_submit_button(
+                            "Connect to Kotak Neo", width="stretch")
+                    if _psubmitted:
+                        from brokers.kotak_neo import save_creds_cache as _port_k_save
+                        _entered = {"NEO_CONSUMER_KEY": _pconsumer.strip(),
+                                    "NEO_MOBILE_NUMBER": _pmobile.strip(),
+                                    "NEO_UCC": _pucc.strip(),
+                                    "NEO_TOTP_SEED": _ptotp.strip(),
+                                    "NEO_MPIN": _pmpin.strip()}
+                        st.session_state["kotak_creds"] = _entered
+                        _port_k_save(_entered)
+                        try:
+                            _c = get_broker(
+                                "kotak_neo", consumer_key=_entered["NEO_CONSUMER_KEY"],
+                                mobile=_entered["NEO_MOBILE_NUMBER"],
+                                ucc=_entered["NEO_UCC"], mpin=_entered["NEO_MPIN"],
+                                totp_seed=_entered["NEO_TOTP_SEED"])
+                            _c.connect()
+                            st.session_state["kotak_client"] = _c
+                            st.session_state.pop("kotak_preview", None)
+                            st.session_state.pop("current_holdings_broker_cache", None)
+                        except Exception as _ke:
+                            st.session_state["port_broker_auth_error"] = f"Connect failed: {_ke}"
+                        st.rerun()
+                    st.caption("Credentials are saved on this host only (0600, "
+                               "gitignored), same store as Place orders. This host's "
+                               "public IP must be whitelisted in Kotak Neo.")
     _showed_broker = False
     if _broker_holdings:
         _target_set = set(last_holdings)
@@ -2750,9 +3006,6 @@ with tab_portfolio:
             }, na_rep="—"),
             hide_index=True, height=340, width="stretch",
         )
-        if st.button("🔄 Refresh broker holdings", key="refresh_broker_holdings_btn"):
-            st.session_state.pop("current_holdings_broker_cache", None)
-            st.rerun()
         _showed_broker = True
     elif _broker_err:
         st.warning(_broker_err)
@@ -2781,8 +3034,8 @@ with tab_portfolio:
                          if is_weekly else f"As of {actual_last.date()}")
                 if _broker_holdings is None and not is_us_universe(universe_label):
                     st.caption("Not connected to a broker — showing the strategy target. "
-                               "Connect via **Place orders** (top of page) or the Broker "
-                               "Holdings page and this section shows your live broker holdings.")
+                               "Use the connect / account controls above (or **Place "
+                               "orders**) to sync live broker holdings into this section.")
                 st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
                            "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
                            "own last rebalance ranking (no extra ranking run).")

@@ -87,10 +87,12 @@ tabs: **Performance** (default — KPIs, equity curve, drawdown, year-wise retur
 order matching the ranker's top rows, then closed newest → oldest), **Portfolio** (the
 full live momentum ranker — Rank, Symbol, Company
 Name, Industry, TrailingReturn/RiskAdjustedScore, Volatility, LastPrice and BUY/HOLD/SELL
-zone — plus Current holdings with Rank/Zone; when a broker is connected (Place-orders
-dialog / Broker Holdings page session, or a saved session restored once per visit),
-Current holdings instead shows the live broker positions — qty, avg cost, market value,
-P&L, weight, target membership — refreshed at most every 60s), and **Data coverage**. **Place orders** and
+zone — plus Current holdings with Rank/Zone; that section also carries the broker
+connection and account controls moved over from the Broker Holdings page (connect
+forms, SnapTrade account selector, Sync holdings, Disconnect — same shared sessions/
+saved creds), and when a broker is connected it shows the live broker positions —
+qty, avg cost, market value, P&L, weight, target membership — refreshed at most
+every 60s), and **Data coverage**. **Place orders** and
 **Refresh price data to latest** sit above the tabs as strategy actions; the order dialog
 shows live holdings → target quantities → exact orders in one table. There is no separate
 Stock Ranker page any more — its full table lives in the Portfolio tab and uses the same
