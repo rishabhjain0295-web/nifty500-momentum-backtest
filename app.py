@@ -1259,6 +1259,18 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                     prices[s] * q for s, q in _all_units.items() if s in prices)
                 _tradeable_value = sum(prices[s] * q for s, q in current.items() if s in prices)
                 _holdings_value = _total_holdings_value if _total_holdings_value > 0 else _tradeable_value
+                # Wealthsimple only: the sizing base also includes the
+                # account's CAD cash (total account value = holdings +
+                # cash). Kotak/Nifty sizing stays holdings-only.
+                try:
+                    _cash = float(client.get_cash_balance())
+                except SnapTradeSessionExpiredError:
+                    raise
+                except Exception:
+                    _cash = 0.0
+                if _cash < 0:
+                    _cash = 0.0
+                _holdings_value += _cash
                 _unrealised_pnl = sum(
                     (prices[s] - float(_holdings[s].avg_price)) * q
                     for s, q in _all_units.items()
@@ -1280,6 +1292,7 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                 st.session_state["snap_preview"] = {
                     "orders": _built_orders, "target": target, "asof": asof_date,
                     "holdings_value": float(_holdings_value),
+                    "cash": float(_cash),
                     "unrealised_pnl": float(_unrealised_pnl),
                     "excluded": sorted(_excluded),
                     "excluded_holdings": _holdings,
@@ -1332,10 +1345,12 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
     _m3.metric("Buy cost", f"{_ccy_st} {buy_v:,.0f}")
     _m4.metric("Net after trades", f"{_ccy_st} {_net:,.0f}")
     st.caption(f"Unrealised P&L in the base: {_ccy_st} {_unrealised_pnl:,.0f} · "
-               f"target as of {preview['asof'].date()} · cash ignored.")
+               f"base includes CAD {float(preview.get('cash') or 0.0):,.0f} account cash · "
+               f"target as of {preview['asof'].date()}.")
     if _net > 0:
         st.caption(f"Buys exceed sell proceeds by {_ccy_st} {_net:,.0f} vs the holdings base "
-                   "(e.g. unpriced exits sold at market, or price moves) — execution does not use cash to cover it.")
+                   "(e.g. unpriced exits sold at market, or price moves) — execution covers "
+                   "the difference from the account cash above plus realised sell proceeds.")
     if len(orders):
         st.download_button("Download order list (CSV)",
                            orders.to_csv(index=False).encode("utf-8"),
@@ -1366,12 +1381,15 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                  for r in orders.itertuples()]
         with st.spinner("Placing sells first; buys follow only after sell fills confirm..."):
             _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
+            _start_cash = float(preview.get("cash") or 0.0)
             if order_type_choice.startswith("Limit"):
                 _exec = client.place_rebalance_orders(
-                    _reqs, use_limit_touch=True, reference_prices=_ref)
+                    _reqs, use_limit_touch=True, reference_prices=_ref,
+                    starting_cash=_start_cash)
             else:
                 _exec = client.place_rebalance_orders(
-                    _reqs, use_limit_touch=False, reference_prices=_ref)
+                    _reqs, use_limit_touch=False, reference_prices=_ref,
+                    starting_cash=_start_cash)
         def _fmt_qty(q) -> str:
             q = float(q)
             return f"{int(q):,}" if q.is_integer() else f"{q:,.4f}".rstrip("0").rstrip(".")

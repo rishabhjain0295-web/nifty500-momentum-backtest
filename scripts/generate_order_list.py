@@ -140,8 +140,25 @@ def main() -> None:
                 prices[s] = float(p)
         # Sizing base = holdings value only (excl. do-not-trade); demat
         # cash/limits are never consulted. --capital, if given, overrides.
+        # SnapTrade/Wealthsimple only: base = TOTAL holdings value (incl.
+        # do-not-trade names) + CAD cash, matching the dashboard dialog.
         _holdings_value = sum(prices[s] * q for s, q in current.items() if s in prices)
-        _sizing_capital = float(args.capital) if args.capital is not None else float(_holdings_value)
+        _snap_cash = 0.0
+        if _fractional:
+            try:
+                from brokers.snaptrade import cad_cash_balance as _cad_cash
+                _all_units_cli = {s: (h.units if getattr(h, "units", None) is not None else h.qty)
+                                  for s, h in current_holdings.items()}
+                for _s in _all_units_cli:
+                    if _s not in prices:
+                        prices[_s] = float(broker.get_quotes([_s]).get(_s)
+                                           or current_holdings[_s].close_price or 0) or prices.get(_s, 0)
+                _holdings_value = sum(prices[s] * q for s, q in _all_units_cli.items() if s in prices)
+                _snap_cash = float(broker.get_cash_balance())
+            except Exception:
+                _snap_cash = 0.0
+        _sizing_capital = (float(args.capital) if args.capital is not None
+                           else float(_holdings_value) + _snap_cash)
         if _sizing_capital <= 0:
             print("Warning: no priced holdings to size buys from -- cash is not used; "
                   "only exit sells (if any) will be generated.")
@@ -182,7 +199,8 @@ def main() -> None:
             _use_touch = bool(getattr(args, "limit_touch", False))
             _ref = {r.symbol: float(r.est_price) for r in orders.itertuples() if float(r.est_price) > 0}
             _results = broker.place_rebalance_orders(
-                _reqs, use_limit_touch=_use_touch, reference_prices=_ref)
+                _reqs, use_limit_touch=_use_touch, reference_prices=_ref,
+                starting_cash=_snap_cash if _fractional else 0.0)
             for res in _results:
                 r = res.request
                 _px = f" @ {r.price:.2f}" if r.price else ""

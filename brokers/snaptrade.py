@@ -100,6 +100,48 @@ def clear_creds_cache() -> None:
         pass
 
 
+def cad_cash_balance(limits) -> float:
+    """CAD cash from a Limits/raw balances payload: sum of the `cash`
+    legs denominated in CAD (list-of-dicts or dict shapes). Falls back
+    to Limits.available_cash (buying power) when no cash legs parse,
+    else 0.0. Buying power is only a fallback -- cash legs are the
+    actual spendable balance and can't be inflated by margin."""
+    raw = getattr(limits, "raw", None) or {}
+    cash = raw.get("cash") if isinstance(raw, dict) else None
+    total: float | None = None
+    if isinstance(cash, list):
+        total = 0.0
+        for leg in cash:
+            if not isinstance(leg, dict):
+                continue
+            cur = leg.get("currency")
+            code = cur.get("code") if isinstance(cur, dict) else cur
+            if code and str(code).upper() != "CAD":
+                continue
+            amt = _f(leg.get("amount"))
+            if amt is not None:
+                total += amt
+        if total == 0.0:
+            total = None if not cash else 0.0
+    elif isinstance(cash, dict):
+        # {'CAD': {'amount': ...}} or {'amount': ..., 'currency': {...}}
+        if "amount" in cash:
+            amt = _f(cash.get("amount"))
+            total = amt
+        else:
+            total = 0.0
+            for cur_code, leg in cash.items():
+                if str(cur_code).upper() != "CAD" or not isinstance(leg, dict):
+                    continue
+                amt = _f(leg.get("amount"))
+                if amt is not None:
+                    total += amt
+    if total is not None:
+        return float(total)
+    avail = getattr(limits, "available_cash", None)
+    return float(avail) if avail is not None else 0.0
+
+
 def _norm_symbol(sym) -> str:
     """SnapTrade symbol (SHOP.TO / AP.UN) -> app ca_stocks form (SHOP / AP-UN)."""
     s = str(sym or "").strip().upper()
@@ -429,6 +471,13 @@ class SnapTradeClient:
         except Exception:
             data = self._api("GET", f"/accounts/{account_id}/balances")
         return Limits(available_cash=self._find_buying_power(data), raw=data if isinstance(data, dict) else {})
+
+    def get_cash_balance(self) -> float:
+        """CAD cash balance from the balances payload (the `cash` legs,
+        not buying power -- margin buying power must not inflate the
+        sizing base). Falls back to available_cash when no cash legs
+        are reported; 0.0 when nothing parses."""
+        return cad_cash_balance(self.get_limits())
 
     # -- securities / quotes ------------------------------------------------------
     def _snap_tickers(self, symbol: str) -> list[str]:
@@ -777,9 +826,11 @@ class SnapTradeClient:
                                reference_prices: dict | None = None,
                                max_stale_pct: float = 0.5, tag: str = "trador",
                                sell_fill_timeout_s: float = 60.0,
-                               poll_interval_s: float = 2.0) -> list[OrderResult]:
+                               poll_interval_s: float = 2.0,
+                               starting_cash: float = 0.0) -> list[OrderResult]:
         """Two-phase rebalance (mirrors Kotak/Wealthsimple): sells first,
-        wait for fills, then buys gated to realised proceeds."""
+        wait for fills, then buys gated to realised proceeds plus any
+        starting cash the caller includes in the sizing base."""
         sells = [r for r in requests if r.side == "SELL"]
         buys = [r for r in requests if r.side != "SELL"]
 
@@ -861,19 +912,25 @@ class SnapTradeClient:
                     f"Reconcile the order book, then re-run the preview."))
             return results
         _budget_state: dict | None = None
+        _proceeds = 0.0
         if sells:
-            _proceeds = 0.0
             for res in sell_results:
                 _st = fill_status.get(str(res.order_id or ""), {})
                 _avg = (_st.get("avg_price") or res.request.price
                         or (reference_prices or {}).get(res.request.symbol))
                 if _avg and _st.get("filled_qty"):
                     _proceeds += float(_st["filled_qty"]) * float(_avg)
-            if _proceeds > 0:
-                _budget_state = {"remaining": float(_proceeds), "spent": 0.0,
-                                 "proceeds": float(_proceeds)}
+        _starting_cash = max(0.0, float(starting_cash or 0.0))
+        _available = _proceeds + _starting_cash
+        if _available > 0:
+            _budget_state = {"remaining": float(_available), "spent": 0.0,
+                             "proceeds": float(_available)}
+            if sells and _proceeds > 0:
+                _fund_msg = (f"realised sale proceeds ${_proceeds:,.2f}"
+                             + (f" + starting cash ${_starting_cash:,.2f}"
+                                if _starting_cash > 0 else "")
+                             + " fund the buys")
                 for res in sell_results:
-                    res.message = (f"{res.message} | realised sale proceeds "
-                                   f"${_proceeds:,.2f} fund the buys").strip(" |")
+                    res.message = (f"{res.message} | {_fund_msg}").strip(" |")
         results.extend(_place_batch(buys, budget_state=_budget_state))
         return results
