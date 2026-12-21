@@ -70,6 +70,7 @@ from order_list_engine import build_order_list
 from streamlit_cache import (
     _save_freq_choice,
     _save_min_price_choice,
+    _save_portfolio_size_choice,
     _save_shared_choice,
     _save_start_capital_choice,
     _save_universe_choice,
@@ -85,6 +86,7 @@ from streamlit_cache import (
     cached_load_universe_symbols,
     sync_freq_widget,
     sync_min_price_widget,
+    sync_portfolio_size_widget,
     sync_shared_widget,
     sync_start_capital_widget,
     sync_universe_widget,
@@ -2073,11 +2075,17 @@ if custom_start_date is not None:
 # Computed once, before the action bar and the tabs: the Place orders action,
 # the All trades log and the Portfolio tab all need the same completed-rebalance
 # target and rank/zone annotations.
+# Per-universe saved value (Canada 500 defaults to CAD 5,000, others
+# 1,000,000); manual edits are remembered per universe for this session.
+trade_log_default = sync_portfolio_size_widget("trade_log_capital", universe_label)
 trade_log_capital = st.number_input(
-    f"Portfolio size for quantity sizing ({_ccy})", min_value=100_000.0, value=1_000_000.0,
-    step=100_000.0, key="trade_log_capital",
+    f"Portfolio size for quantity sizing ({_ccy})", min_value=1_000.0, value=trade_log_default,
+    step=1_000.0 if universe_label == "Canada 500" else 100_000.0, key="trade_log_capital",
+    on_change=_save_portfolio_size_choice, args=("trade_log_capital", universe_label),
     help="Used for trade-log share quantities and as the order-preview fallback "
-         "capital. Live broker sizing always uses actual holdings value (cash ignored)."
+         "capital. Live broker sizing always uses actual holdings value (cash ignored). "
+         "Saved per universe for this browser session (Canada 500 defaults to CAD 5,000); "
+         "a fresh session starts again from the default."
 )
 today_ts = pd.Timestamp.today().normalize()
 complete_holdings = [(d, h) for d, h in holdings_history if d <= today_ts] or holdings_history

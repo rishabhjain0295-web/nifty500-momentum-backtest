@@ -256,6 +256,37 @@ def _save_start_capital_choice(page_key: str, universe_label: str) -> None:
     st.session_state["start_capital_by_universe"] = cap_map
 
 
+# --- Portfolio size for quantity sizing (per universe) -----------------------
+# Same pattern as starting capital, separate map: the All-trades share
+# quantities (and the order-preview fallback capital) are sized on this.
+# Canada 500 defaults to CAD 5,000 (the small Wealthsimple personal
+# account); other universes keep 1,000,000. Edits are remembered per
+# universe for the browser session (like starting capital -- a fresh
+# session starts again from these defaults).
+DEFAULT_PORTFOLIO_SIZE_BY_UNIVERSE = {"Canada 500": 5_000.0}
+
+
+def default_portfolio_size_for_universe(universe_label: str) -> float:
+    return float(DEFAULT_PORTFOLIO_SIZE_BY_UNIVERSE.get(universe_label, 1_000_000.0))
+
+
+def sync_portfolio_size_widget(page_key: str, universe_label: str) -> float:
+    """Set the Portfolio-size widget from the per-universe default/map.
+    Must be called BEFORE the number_input is instantiated."""
+    size_map = st.session_state.get("portfolio_size_by_universe") or {}
+    st.session_state["portfolio_size_by_universe"] = size_map
+    value = size_map.get(universe_label, default_portfolio_size_for_universe(universe_label))
+    st.session_state[page_key] = float(value)
+    return float(value)
+
+
+def _save_portfolio_size_choice(page_key: str, universe_label: str) -> None:
+    """on_change callback: remember this universe's edited portfolio size."""
+    size_map = st.session_state.get("portfolio_size_by_universe") or {}
+    size_map[universe_label] = float(st.session_state[page_key])
+    st.session_state["portfolio_size_by_universe"] = size_map
+
+
 # --- Shared minimum-price filter (per universe) ------------------------------
 # The min-price DEFAULT differs by universe (Rs 10 IN / $1 US+CA / $0 CDRs),
 # so a single shared widget key would leak one market's value into another.
