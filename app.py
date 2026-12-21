@@ -131,6 +131,106 @@ def rank_annotations(rankings_history, n_stocks: int, hold_rank: int) -> dict[st
     return out
 
 
+def _connected_broker_holdings(universe_label: str):
+    """Live broker holdings dict if a broker is connected, else (None, label, err).
+
+    "Connected" = a client in session_state (set by the Place-orders dialogs
+    or the Broker Holdings page, whose sessions are shared), or a saved
+    session/credentials on this host restored once per browser session
+    (Kotak: same-day disk session validated with a holdings call, like its
+    dialog; SnapTrade: saved creds + connect(), like Broker Holdings).
+    Results are cached
+    in session_state for 60s (the Refresh button / order execution clears
+    the cache) so slider drags don't hammer the broker API.
+    """
+    if is_us_universe(universe_label):
+        return None, "", None
+    _is_ca = is_ca_universe(universe_label)
+    _client_key = "snap_client" if _is_ca else "kotak_client"
+    _label = "SnapTrade (Wealthsimple)" if _is_ca else "Kotak Neo"
+    _cache_key = "current_holdings_broker_cache"
+    client = st.session_state.get(_client_key)
+    if client is None and not st.session_state.get(f"broker_restore_tried_{_client_key}"):
+        # One restore attempt per browser session (saved creds/session on
+        # this host, same sources the dialogs and Broker Holdings page
+        # use) -- after that, "connected" means a client in session_state.
+        st.session_state[f"broker_restore_tried_{_client_key}"] = True
+        try:
+            if _is_ca:
+                from brokers.snaptrade import load_creds_cache as _snap_creds
+                _disk = _snap_creds()
+                if _disk.get("ST_CLIENT_ID"):
+                    client = get_broker(
+                        "snaptrade", client_id=_disk.get("ST_CLIENT_ID"),
+                        consumer_key=_disk.get("ST_CONSUMER_KEY"),
+                        user_id=_disk.get("ST_USER_ID") or None,
+                        user_secret=_disk.get("ST_USER_SECRET") or None,
+                        account_id=_disk.get("ST_ACCOUNT_ID") or None,
+                        mode=_disk.get("ST_MODE") or "personal")
+                    client.connect()
+                    st.session_state[_client_key] = client
+            else:
+                from brokers.kotak_neo import (
+                    clear_session_cache as _k_clear,
+                    load_creds_cache as _k_creds,
+                    load_session_cache as _k_sess,
+                )
+                _disk = _k_creds()
+                _sess = _k_sess(_disk.get("NEO_CONSUMER_KEY"), _disk.get("NEO_UCC"),
+                                _disk.get("NEO_MOBILE_NUMBER"))
+                if _sess:
+                    client = get_broker(
+                        "kotak_neo", consumer_key=_disk.get("NEO_CONSUMER_KEY"),
+                        mobile=_disk.get("NEO_MOBILE_NUMBER"), ucc=_disk.get("NEO_UCC"),
+                        mpin=_disk.get("NEO_MPIN"), totp_seed=_disk.get("NEO_TOTP_SEED"),
+                        session=_sess)
+                    client.get_holdings()  # validation call
+                    st.session_state[_client_key] = client
+        except Exception as _e:
+            client = None
+            if not _is_ca and ("KotakSessionExpiredError" in type(_e).__name__
+                               or "session" in str(_e).lower()):
+                try:
+                    from brokers.kotak_neo import clear_session_cache as _k_clear2
+                    _k_clear2()
+                except Exception:
+                    pass
+    if client is None:
+        return None, _label, None
+    _acct = ""
+    if _is_ca:
+        try:
+            _acct = str(client._resolve_account_id() or "")
+        except Exception:
+            _acct = ""
+    _now = pd.Timestamp.now().timestamp()
+    _cached = st.session_state.get(_cache_key) or {}
+    if (_cached.get("client_key") == _client_key and _cached.get("acct") == _acct
+            and _cached.get("holdings") is not None
+            and _now - float(_cached.get("at", 0)) < 60):
+        return _cached["holdings"], _cached.get("label") or _label, None
+    try:
+        _holdings = client.get_holdings()
+    except Exception as _e:
+        st.session_state.pop(_client_key, None)
+        st.session_state.pop(_cache_key, None)
+        return None, _label, (f"{_label} holdings fetch failed ({_e}) — showing the "
+                              "strategy target instead. Reconnect via Place orders.")
+    if _is_ca:
+        try:
+            for _a in client.get_accounts():
+                if str(_a.get("id")) == _acct and _acct:
+                    _label = client.account_label(_a)
+                    break
+        except Exception:
+            pass
+    st.session_state[_cache_key] = {
+        "client_key": _client_key, "acct": _acct, "at": _now,
+        "holdings": _holdings, "label": _label,
+    }
+    return _holdings, _label, None
+
+
 def holdings_to_orders_view(all_holdings: dict, excluded: set[str], target: list[str],
                             orders: pd.DataFrame, rank_info: dict[str, dict[str, object]],
                             ccy: str) -> pd.DataFrame:
@@ -569,6 +669,7 @@ def _kotak_orders_dialog(target, asof_date, n_stocks, capital, rank_info=None):
                      f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
                      f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results
+        st.session_state.pop("current_holdings_broker_cache", None)
         if any("[reauth-required]" in (r["message"] or "") for r in results):
             _force_reauth("Kotak rejected the session during order placement — "
                           "reconnect (fresh TOTP+MPIN) before placing anything else. "
@@ -900,6 +1001,7 @@ def _wealthsimple_orders_dialog(target, asof_date, n_stocks, capital, rank_info=
                      f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
                      f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results
+        st.session_state.pop("current_holdings_broker_cache", None)
         if any("[reauth-required]" in (r["message"] or "") for r in results):
             _force_reauth_ws("Wealthsimple rejected the session during order placement — "
                              "reconnect before placing anything else. "
@@ -1232,6 +1334,7 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                      f"{(' @ ' + format(r.price, ',.2f')) if r.price else ''}: "
                      f"**{'OK' if res.ok else 'FAILED'}** {res.order_id or ''} {res.message}")
         st.session_state["broker_exec_results"] = results
+        st.session_state.pop("current_holdings_broker_cache", None)
         if any("[reauth-required]" in (r["message"] or "") for r in results):
             _force_reauth_snap("SnapTrade rejected the credentials during order placement — "
                                "check Client ID/Consumer Key (and user secret) before retrying. "
@@ -2009,6 +2112,7 @@ with _action_l:
         st.session_state.pop("kotak_preview", None)
         st.session_state.pop("ws_preview", None)
         st.session_state.pop("snap_preview", None)
+        st.session_state.pop("current_holdings_broker_cache", None)
         st.session_state["show_kotak_dialog"] = True
         st.session_state["kotak_dialog_rerun_token"] = False
         if _is_ca_broker:
@@ -2589,45 +2693,107 @@ with tab_portfolio:
                     mime="text/csv",
                 )
     st.subheader("Current holdings")
-    if complete_holdings:
-        # Same completed-rebalance set as the All Trades log above (defined
-        # there): holdings after the last completed rebalance, dated by the
-        # actual last trading day of that period -- not the future-dated
-        # in-progress period's intended holdings. This IS the target set
-        # passed to the order dialog below.
-        _past = trade_trading_dates[trade_trading_dates <= last_date]
-        actual_last = _past.max() if len(_past) else last_date
-        if last_holdings == ["GOLD"]:
-            st.caption(f"As of {actual_last.date()} (last completed rebalance)")
-            st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
+    # Connected broker? Then this shows what is ACTUALLY in the broker
+    # account (live qty/cost/value), not the backtest target. The target
+    # table below is the fallback when no broker is connected (US
+    # universes never connect), and after a fetch failure.
+    _broker_holdings, _broker_label, _broker_err = _connected_broker_holdings(universe_label)
+    _showed_broker = False
+    if _broker_holdings:
+        _target_set = set(last_holdings)
+        _brows = []
+        for _sym, _h in _broker_holdings.items():
+            _px = _h.close_price if _h.close_price else None
+            _mv = (_px * _h.qty) if _px else None
+            _r = rank_info.get(str(_sym), {})
+            _brows.append({
+                "Symbol": _sym,
+                "Qty": _h.qty,
+                "Avg cost": _h.avg_price,
+                "Last price": _px,
+                "Market value": _mv,
+                "P&L vs avg": ((_mv - _h.avg_price * _h.qty)
+                               if (_mv is not None and _h.avg_price) else None),
+                "Rank": _r.get("rank"),
+                "Zone": _r.get("zone", ""),
+                "In target": "Yes" if _sym in _target_set else "",
+                "Do not trade": "Yes" if getattr(_h, "do_not_trade", False) else "",
+                "_sort_rank": _r.get("rank") if _r.get("rank") is not None else 10 ** 9,
+            })
+        _bdf = pd.DataFrame(_brows).sort_values(["_sort_rank", "Symbol"]).drop(columns="_sort_rank")
+        _btotal = float(_bdf["Market value"].sum(skipna=True))
+        _bdf["Weight %"] = (_bdf["Market value"] / _btotal * 100) if _btotal > 0 else 0.0
+        _bdf = _bdf[["Symbol", "Qty", "Avg cost", "Last price", "Market value",
+                     "P&L vs avg", "Weight %", "Rank", "Zone", "In target", "Do not trade"]]
+        st.caption(
+            f"Live holdings in **{_broker_label}** (actual broker positions, refreshed "
+            f"at most every 60s; Last price is the broker-reported price in the "
+            f"holdings payload) · total {_ccy} {_btotal:,.0f} · "
+            f"{int((_bdf['In target'] == 'Yes').sum())} of {len(_bdf)} are in the "
+            "current strategy target. Rank/Zone from the backtest's last ranking. "
+            "Tag do-not-trade names in Place orders or the Broker Holdings page."
+        )
+        st.dataframe(
+            _bdf.style.format({
+                "Avg cost": f"{_ccy} {{:,.2f}}", "Last price": f"{_ccy} {{:,.2f}}",
+                "Market value": f"{_ccy} {{:,.0f}}", "P&L vs avg": f"{_ccy} {{:,.0f}}",
+                "Weight %": "{:.2f}%", "Qty": "{:,}",
+                "Rank": lambda v: "" if pd.isna(v) else f"{int(v)}",
+            }, na_rep="—"),
+            hide_index=True, height=340, width="stretch",
+        )
+        if st.button("🔄 Refresh broker holdings", key="refresh_broker_holdings_btn"):
+            st.session_state.pop("current_holdings_broker_cache", None)
+            st.rerun()
+        _showed_broker = True
+    elif _broker_err:
+        st.warning(_broker_err)
+    elif _broker_holdings is not None and not _broker_holdings:
+        st.info(f"Connected to {_broker_label}, but that account currently holds no positions.")
+    if not _showed_broker:
+        if complete_holdings:
+            # Same completed-rebalance set as the All Trades log above (defined
+            # there): holdings after the last completed rebalance, dated by the
+            # actual last trading day of that period -- not the future-dated
+            # in-progress period's intended holdings. This IS the target set
+            # passed to the order dialog below.
+            _past = trade_trading_dates[trade_trading_dates <= last_date]
+            actual_last = _past.max() if len(_past) else last_date
+            if last_holdings == ["GOLD"]:
+                st.caption(f"As of {actual_last.date()} (last completed rebalance)")
+                st.info("Currently in the **gold defensive regime** -- 100% GOLDBEES, no individual stocks held.")
+            else:
+                # Weekly: show both the actual last trading day the prices
+                # printed on AND the Friday period-end label it belongs to
+                # (e.g. data ending Wed Dec-09 sits in the week ending Fri
+                # Dec-11) -- otherwise "As of <Wed>" looks like a midweek
+                # rebalance that never happened.
+                _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
+                         f"week ending {last_date.date()} {last_date.day_name()})"
+                         if is_weekly else f"As of {actual_last.date()}")
+                if _broker_holdings is None and not is_us_universe(universe_label):
+                    st.caption("Not connected to a broker — showing the strategy target. "
+                               "Connect via **Place orders** (top of page) or the Broker "
+                               "Holdings page and this section shows your live broker holdings.")
+                st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
+                           "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
+                           "own last rebalance ranking (no extra ranking run).")
+                _hold_rows = []
+                for _s in last_holdings:
+                    _r = rank_info.get(_s, {})
+                    _hold_rows.append({
+                        "Symbol": _s,
+                        "Rank": _r.get("rank", ""),
+                        "Zone": _r.get("zone", ""),
+                    })
+                st.dataframe(pd.DataFrame(_hold_rows), hide_index=True, height=300)
+                st.caption("Target set above is what **Place orders** (top of page) uses. "
+                           "Rank/Zone come from the backtest's own last rebalance.")
         else:
-            # Weekly: show both the actual last trading day the prices
-            # printed on AND the Friday period-end label it belongs to
-            # (e.g. data ending Wed Dec-09 sits in the week ending Fri
-            # Dec-11) -- otherwise "As of <Wed>" looks like a midweek
-            # rebalance that never happened.
-            _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
-                     f"week ending {last_date.date()} {last_date.day_name()})"
-                     if is_weekly else f"As of {actual_last.date()}")
-            st.caption(f"{_asof} ({len(last_holdings)} stocks, equal-weighted, after last completed rebalance) "
-                       "— this is the target set used by Place orders; Rank/Zone come from the backtest's "
-                       "own last rebalance ranking (no extra ranking run).")
-            _hold_rows = []
-            for _s in last_holdings:
-                _r = rank_info.get(_s, {})
-                _hold_rows.append({
-                    "Symbol": _s,
-                    "Rank": _r.get("rank", ""),
-                    "Zone": _r.get("zone", ""),
-                })
-            st.dataframe(pd.DataFrame(_hold_rows), hide_index=True, height=300)
-            st.caption("Target set above is what **Place orders** (top of page) uses. "
-                       "Rank/Zone come from the backtest's own last rebalance.")
-            if st.session_state.get("broker_exec_results"):
-                with st.expander("Last broker execution results"):
-                    st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
-    else:
-        st.caption("No rebalance has occurred yet with these parameters.")
+            st.caption("No rebalance has occurred yet with these parameters.")
+    if st.session_state.get("broker_exec_results"):
+        with st.expander("Last broker execution results"):
+            st.dataframe(pd.DataFrame(st.session_state["broker_exec_results"]), hide_index=True, width="stretch")
 
 with tab_data:
     st.subheader("Data coverage")
