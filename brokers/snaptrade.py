@@ -519,7 +519,14 @@ class SnapTradeClient:
 
     # -- trading (exactly one attempt; mirrors Kotak/Wealthsimple safety) ----------
     def place_order(self, req: OrderRequest) -> OrderResult:
-        if req.order_type == "L" and (not req.price or req.price <= 0):
+        _units = round(float(req.qty), 4)
+        # Wealthsimple rejects fractional LIMIT orders (HTTP 400 code 1141:
+        # "Fractional limit and stop-limit orders are not supported, please
+        # use a market order"). Fractional quantities therefore always go
+        # as market orders; whole-share orders keep the requested type.
+        _frac_limit = (req.order_type == "L" and _units > 0
+                       and not float(_units).is_integer())
+        if req.order_type == "L" and not _frac_limit and (not req.price or req.price <= 0):
             return OrderResult(req, False, None,
                                "limit order requires a positive price (fetch a fresh quote first)")
         account_id = None
@@ -533,16 +540,15 @@ class SnapTradeClient:
         if not account_id:
             return OrderResult(req, False, None,
                                "no SnapTrade account connected -- link Wealthsimple in the Connection Portal first")
-        _units = round(float(req.qty), 4)
         if _units <= 0:
             return OrderResult(req, False, None,
                                f"qty must be positive (got {req.qty!r}) -- order NOT sent")
         body: dict = {
             "account_id": str(account_id),
             "action": "BUY" if req.side == "BUY" else "SELL",
-            "order_type": "Limit" if req.order_type == "L" else "Market",
+            "order_type": "Market" if _frac_limit else ("Limit" if req.order_type == "L" else "Market"),
             "time_in_force": "Day",
-            # Wealthsimple supports fractional units (incl. limit orders);
+            # Fractional units supported (market orders only, see above);
             # send whole numbers as ints, fractions at 4dp broker precision.
             "units": int(_units) if float(_units).is_integer() else _units,
             "client_order_id": str(uuid.uuid4()),
@@ -553,7 +559,7 @@ class SnapTradeClient:
         else:
             body["symbol"] = (sec or {}).get("ticker") or f"{_norm_symbol(req.symbol)}.TO"
             body["universal_symbol_id"] = None
-        if req.order_type == "L":
+        if req.order_type == "L" and not _frac_limit:
             body["price"] = round(float(req.price), 2)
         try:
             resp = self._signed_request("POST", "/trade/place", body=body)
@@ -578,6 +584,9 @@ class SnapTradeClient:
         status = str(data.get("status") or "").upper()
         ok = bool(oid) and status not in ("REJECTED", "FAILED")
         msg = f"status={status}" if status else ""
+        if _frac_limit:
+            msg = (f"{msg} fractional qty -> market order "
+                   f"(fractional limit orders not supported)").strip()
         if req.tag:
             msg = (f"{msg} tag={req.tag}").strip()
         return OrderResult(req, ok, str(oid) if oid else None, msg, data if isinstance(data, dict) else {})
@@ -641,12 +650,25 @@ class SnapTradeClient:
             _base_tag = (req.tag or tag or "trador").strip()
             _uniq = _base_tag if (len(_base_tag) > 7 and _base_tag.rsplit("-", 1)[-1].isdigit()) \
                 else f"{_base_tag}-{time.time_ns()}"
-            res = self.place_order(OrderRequest(
-                symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
-                product=req.product, order_type="L", price=price,
-                validity=req.validity, tag=_uniq))
-            res.message = (f"{res.message} | limit {price:.2f} @ touch "
-                           f"(bid {quote.bid}, ask {quote.ask}, ltp {quote.ltp})").strip(" |")
+            _is_frac = not float(req.qty).is_integer()
+            if _is_frac:
+                # Wealthsimple rejects fractional LIMIT orders (400/1141);
+                # fractional quantities go as MARKET orders at the touch
+                # (price above still used for the stale guard + budget).
+                res = self.place_order(OrderRequest(
+                    symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
+                    product=req.product, order_type="MKT", price=None,
+                    validity=req.validity, tag=_uniq))
+                res.message = (f"{res.message} | fractional qty -> market order @ touch "
+                               f"{price:.2f} (bid {quote.bid}, ask {quote.ask}, "
+                               f"ltp {quote.ltp})").strip(" |")
+            else:
+                res = self.place_order(OrderRequest(
+                    symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
+                    product=req.product, order_type="L", price=price,
+                    validity=req.validity, tag=_uniq))
+                res.message = (f"{res.message} | limit {price:.2f} @ touch "
+                               f"(bid {quote.bid}, ask {quote.ask}, ltp {quote.ltp})").strip(" |")
             if cost_budget_state is not None and req.side == "BUY" and res.ok:
                 cost_budget_state["remaining"] = max(
                     0.0, float(cost_budget_state.get("remaining", 0.0)) - _buy_cost)
