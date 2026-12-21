@@ -520,12 +520,19 @@ class SnapTradeClient:
     # -- trading (exactly one attempt; mirrors Kotak/Wealthsimple safety) ----------
     def place_order(self, req: OrderRequest) -> OrderResult:
         _units = round(float(req.qty), 4)
-        # Wealthsimple rejects fractional LIMIT orders (HTTP 400 code 1141:
-        # "Fractional limit and stop-limit orders are not supported, please
-        # use a market order"). Fractional quantities therefore always go
-        # as market orders; whole-share orders keep the requested type.
-        _frac_limit = (req.order_type == "L" and _units > 0
-                       and not float(_units).is_integer())
+        _is_frac = _units > 0 and not float(_units).is_integer()
+        # Wealthsimple rejects fractional LIMIT orders (400/1141), and
+        # fractional BUY orders by units too ("please use a whole number
+        # of units, or provide a notional value"). So: fractional orders
+        # always go as MARKET; fractional BUYs carry notional_value
+        # (qty x reference price, units=null) instead of units, while
+        # fractional SELLs sell exact units. Whole-share orders unchanged.
+        _frac_limit = (req.order_type == "L" and _is_frac)
+        _frac_buy_notional = _is_frac and str(req.side).upper() == "BUY"
+        if _frac_buy_notional and (not req.price or req.price <= 0):
+            return OrderResult(req, False, None,
+                               "fractional BUY requires a reference price to compute its "
+                               "notional value (fetch a fresh quote first) -- order NOT sent")
         if req.order_type == "L" and not _frac_limit and (not req.price or req.price <= 0):
             return OrderResult(req, False, None,
                                "limit order requires a positive price (fetch a fresh quote first)")
@@ -543,14 +550,17 @@ class SnapTradeClient:
         if _units <= 0:
             return OrderResult(req, False, None,
                                f"qty must be positive (got {req.qty!r}) -- order NOT sent")
+        _notional = round(_units * float(req.price), 2) if _frac_buy_notional else None
         body: dict = {
             "account_id": str(account_id),
             "action": "BUY" if req.side == "BUY" else "SELL",
-            "order_type": "Market" if _frac_limit else ("Limit" if req.order_type == "L" else "Market"),
+            "order_type": "Market" if (_frac_limit or _frac_buy_notional) else ("Limit" if req.order_type == "L" else "Market"),
             "time_in_force": "Day",
-            # Fractional units supported (market orders only, see above);
-            # send whole numbers as ints, fractions at 4dp broker precision.
-            "units": int(_units) if float(_units).is_integer() else _units,
+            # Fractional BUYs go by notional_value with units=null (API
+            # mutual exclusivity); everything else sends units (whole
+            # numbers as ints, fractional sells at 4dp broker precision).
+            "units": None if _frac_buy_notional else (int(_units) if float(_units).is_integer() else _units),
+            "notional_value": _notional,
             "client_order_id": str(uuid.uuid4()),
         }
         if sec and sec.get("universal_symbol_id"):
@@ -584,7 +594,10 @@ class SnapTradeClient:
         status = str(data.get("status") or "").upper()
         ok = bool(oid) and status not in ("REJECTED", "FAILED")
         msg = f"status={status}" if status else ""
-        if _frac_limit:
+        if _frac_buy_notional:
+            msg = (f"{msg} fractional BUY by notional ${_notional:,.2f} "
+                   f"(market; fills ~{_units:,.4f} units at execution price)").strip()
+        elif _frac_limit:
             msg = (f"{msg} fractional qty -> market order "
                    f"(fractional limit orders not supported)").strip()
         if req.tag:
@@ -652,14 +665,19 @@ class SnapTradeClient:
                 else f"{_base_tag}-{time.time_ns()}"
             _is_frac = not float(req.qty).is_integer()
             if _is_frac:
-                # Wealthsimple rejects fractional LIMIT orders (400/1141);
-                # fractional quantities go as MARKET orders at the touch
-                # (price above still used for the stale guard + budget).
+                # Wealthsimple rejects fractional LIMIT orders (400/1141)
+                # and fractional BUYs by units; fractional quantities go
+                # as MARKET orders at the touch (price above still used
+                # for the stale guard + budget, and as the notional
+                # reference for fractional BUYs). Fractional SELLs sell
+                # exact units; fractional BUYs send notional_value.
                 res = self.place_order(OrderRequest(
                     symbol=req.symbol, side=req.side, qty=req.qty, exch=req.exch,
-                    product=req.product, order_type="MKT", price=None,
+                    product=req.product, order_type="MKT", price=price,
                     validity=req.validity, tag=_uniq))
-                res.message = (f"{res.message} | fractional qty -> market order @ touch "
+                _how = ("by notional value" if str(req.side).upper() == "BUY"
+                        else "exact units")
+                res.message = (f"{res.message} | fractional qty -> market order { _how} @ touch "
                                f"{price:.2f} (bid {quote.bid}, ask {quote.ask}, "
                                f"ltp {quote.ltp})").strip(" |")
             else:
@@ -800,6 +818,11 @@ class SnapTradeClient:
                                 f"skipped: est. buy cost ${_est_cost:,.2f} exceeds remaining "
                                 f"trador sale proceeds ${_remaining:,.2f} -- NOT sent"))
                             continue
+                if (str(req.side).upper() == "BUY" and not float(req.qty).is_integer()
+                        and not req.price):
+                    # Fractional BUY needs a reference price for its
+                    # notional value (place_order computes it from req.price).
+                    req.price = (reference_prices or {}).get(req.symbol)
                 res = self.place_market_order(req)
                 if budget_state is not None and req.side == "BUY" and res.ok and _est_cost:
                     budget_state["remaining"] = max(0.0, float(budget_state.get("remaining", 0.0)) - _est_cost)

@@ -1340,8 +1340,9 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
         help="Limit at touch: fresh quote per order (buys at best ask, sells at best bid, "
              "0.01 tick), stale-quote guard stops the batch. Fractional quantities are sent "
              "as market orders at the touch (Wealthsimple does not support fractional limit "
-             "orders). Either style runs SELLS FIRST and sends buys only after sell fills "
-             "confirm, gated to realised proceeds.",
+             "orders; fractional buys go by dollar notional amount). Either style runs "
+             "SELLS FIRST and sends buys only after sell fills confirm, gated to realised "
+             "proceeds.",
     )
     confirm = st.checkbox(
         "I confirm this preview is correct and I want to place these orders now."
