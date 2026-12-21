@@ -55,6 +55,7 @@ from backtest_engine import (
     ensure_stock_data_for_universe,
     hourly_dir_for_universe,
     is_ca_universe,
+    is_merged_universe,
     is_us_universe,
     stocks_dir_for_universe,
 )
@@ -123,7 +124,9 @@ with st.sidebar:
     is_orb_short = is_orb and orb_direction == "short"
 
     st.header("Universe")
-    universe_options = list(UNIVERSES.keys())
+    # Combined Canada + Nifty 500 has no hourly-bars set here (daily-only
+    # universe) -- excluded from Swing's options.
+    universe_options = [u for u in UNIVERSES if not is_merged_universe(u)]
     # Shared selection with Backtest/SIP (see app.py): last-selected
     # universe carries over when navigating, in both directions.
     sync_universe_widget("swing_universe", universe_options)

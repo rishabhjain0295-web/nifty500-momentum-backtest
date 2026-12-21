@@ -232,7 +232,7 @@ def _save_freq_choice(page_key: str, universe_label: Optional[str] = None) -> No
 # --- Starting capital default (per universe) ---------------------------------
 # Canada 500 starts at CAD 5,000 (matches the small Wealthsimple personal
 # account used for live rebalances); other universes keep Rs 1,00,000.
-DEFAULT_START_CAPITAL_BY_UNIVERSE = {"Canada 500": 5_000.0}
+DEFAULT_START_CAPITAL_BY_UNIVERSE = {"Canada 500": 5_000.0, "Canada + Nifty 500": 5_000.0}
 
 
 def default_start_capital_for_universe(universe_label: str) -> float:
@@ -263,7 +263,7 @@ def _save_start_capital_choice(page_key: str, universe_label: str) -> None:
 # account); other universes keep 1,000,000. Edits are remembered per
 # universe for the browser session (like starting capital -- a fresh
 # session starts again from these defaults).
-DEFAULT_PORTFOLIO_SIZE_BY_UNIVERSE = {"Canada 500": 5_000.0}
+DEFAULT_PORTFOLIO_SIZE_BY_UNIVERSE = {"Canada 500": 5_000.0, "Canada + Nifty 500": 5_000.0}
 
 
 def default_portfolio_size_for_universe(universe_label: str) -> float:

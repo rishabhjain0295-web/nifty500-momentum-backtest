@@ -104,6 +104,16 @@ sidebar filters as the backtest.
 | **NASDAQ-100**     | Nifty 100    | NASDAQ-100 (`^NDX`)    | `nasdaq100.csv` (~100)           | `us_stocks/*.csv`   |
 | **Canada 500**     | S&P 500      | S&P/TSX Composite (`^GSPTSE`) | `tsxcomposite.csv` (~260*) | `ca_stocks/*.csv`   |
 | **US CDRs (CAD Hedged)** | —    | S&P 500 CAD Hedged (XSP.TO) | `uscdrs.csv` (~40) | `ca_stocks/*.csv`   |
+| **Canada + Nifty 500** | TSX + Nifty 500 combined | TSX/Nifty 50-50 avg (`CANADANIFTY500.csv`) | `canadanifty500.csv` (760) | `merged_stocks/*.csv` (generated `IN_`/`CA_` symlinks into `stocks/` + `ca_stocks/`) |
+
+**Canada + Nifty 500** merges the TSX Composite and Nifty 500 constituent pools into one
+ranking (top N across both, `IN_`/`CA_`-prefixed symbols) with the same sidebar filters as
+every other universe (frequency, lookbacks, ranking/volatility/sanity/52-week screens,
+debt screen on the Canadian leg, exit band, stoploss/T+1). Prices stay in native Rs/CAD per
+column, so returns are averaged across markets and FX moves are not modelled; the
+minimum-price filter defaults to 0 (one numeric threshold across Rs/CAD is meaningless).
+The benchmark is a synthetic 50/50 average of the TSX and Nifty 500 levels. There is no
+single-broker execution (two markets) — use the CSV order lists per market.
 
 \* Canada has no 500-stock cap-weighted index — “Canada 500” is the S&P/TSX Composite
 under its requested label: all of that index's current constituents (~220–240, in CAD via

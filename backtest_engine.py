@@ -31,6 +31,10 @@ ROOT = Path(__file__).resolve().parent
 STOCKS_DIR = ROOT / "data" / "stocks"
 US_STOCKS_DIR = ROOT / "data" / "us_stocks"
 CA_STOCKS_DIR = ROOT / "data" / "ca_stocks"
+# Combined Canada + Nifty 500 universe: generated dir of IN_/CA_-prefixed
+# symlinks into the two source dirs (see build_merged_stock_data).
+MERGED_STOCKS_DIR = ROOT / "data" / "merged_stocks"
+MERGED_HOURLY_DIR = ROOT / "data" / "merged_hourly"
 INDEX_DIR = ROOT / "data" / "index"
 ETF_DIR = ROOT / "data" / "etfs"
 HOURLY_DIR = ROOT / "data" / "hourly"
@@ -195,7 +199,11 @@ def refresh_data_from_archive(target_dir: Path, archive_url: str | None = None,
 def refresh_stock_data_for_universe(name: str) -> None:
     """Refresh the daily price directory for `name`'s market from its
     data-v1 Release zip (IN/US/CA). Raises on failure (UI catches)."""
-    if is_us_universe(name):
+    if is_merged_universe(name):
+        refresh_data_from_archive(STOCKS_DIR, None, "DATA_ARCHIVE_URL", DATA_ARCHIVE_URL)
+        refresh_data_from_archive(CA_STOCKS_DIR, None, "CA_DATA_ARCHIVE_URL", CA_DATA_ARCHIVE_URL)
+        build_merged_stock_data(force=True)
+    elif is_us_universe(name):
         refresh_data_from_archive(US_STOCKS_DIR, None, "US_DATA_ARCHIVE_URL", US_DATA_ARCHIVE_URL)
     elif is_ca_universe(name):
         refresh_data_from_archive(CA_STOCKS_DIR, None, "CA_DATA_ARCHIVE_URL", CA_DATA_ARCHIVE_URL)
@@ -203,8 +211,46 @@ def refresh_stock_data_for_universe(name: str) -> None:
         refresh_data_from_archive(STOCKS_DIR, None, "DATA_ARCHIVE_URL", DATA_ARCHIVE_URL)
 
 
+def build_merged_stock_data(force: bool = False) -> bool:
+    """(Re)build data/merged_stocks/ for the Canada + Nifty 500 universe:
+    IN_<SYM>.csv symlinks into data/stocks/ plus CA_<SYM>.csv symlinks
+    into data/ca_stocks/ (copies when symlinks are unavailable). The
+    prefixes keep the two markets' symbols collision-free in one wide
+    price frame; every existing loader then works unchanged. No-op when
+    the wanted file set already matches (unless force). Returns True
+    when the merged dir has price files afterwards."""
+    plan: list[tuple[Path, str]] = []
+    for _src_dir, _pfx in ((STOCKS_DIR, "IN_"), (CA_STOCKS_DIR, "CA_")):
+        if not _src_dir.exists():
+            continue
+        for _f in sorted(_src_dir.glob("*.csv")):
+            if _f.stem.startswith("_"):
+                continue
+            plan.append((_f, _pfx))
+    if not plan:
+        return False
+    MERGED_STOCKS_DIR.mkdir(parents=True, exist_ok=True)
+    _wanted = {f"{_pfx}{_src.stem}.csv" for _src, _pfx in plan}
+    _existing = {p.name for p in MERGED_STOCKS_DIR.glob("*.csv")}
+    if not force and _existing == _wanted:
+        return True
+    for _old in MERGED_STOCKS_DIR.glob("*.csv"):
+        _old.unlink(missing_ok=True)
+    for _old in MERGED_STOCKS_DIR.glob("_consolidated_*.parquet"):
+        _old.unlink(missing_ok=True)
+    for _src, _pfx in plan:
+        _dest = MERGED_STOCKS_DIR / f"{_pfx}{_src.stem}.csv"
+        try:
+            _dest.symlink_to(_src.resolve())
+        except (OSError, NotImplementedError):
+            shutil.copy2(_src, _dest)
+    return any(MERGED_STOCKS_DIR.glob("*.csv"))
+
+
 def hourly_dir_for_universe(name: str) -> Path:
-    """Hourly-bars directory for a universe's market (IN/US/CA)."""
+    """Hourly-bars directory for a universe's market (IN/US/CA/MERGED)."""
+    if is_merged_universe(name):
+        return MERGED_HOURLY_DIR
     if is_us_universe(name):
         return US_HOURLY_DIR
     if is_ca_universe(name):
@@ -214,8 +260,11 @@ def hourly_dir_for_universe(name: str) -> Path:
 
 def ensure_hourly_data_for_universe(name: str) -> bool:
     """Bootstrap hourly bars for a universe's market. India keeps its
-    original raising behaviour; US/CA are the tolerant add-ons."""
+    original raising behaviour; US/CA are the tolerant add-ons. The
+    combined universe has no hourly set (the Swing page excludes it)."""
     market = market_for_universe(name)
+    if market == "MERGED":
+        return False
     if market == "US":
         return ensure_us_hourly_data()
     if market == "CA":
@@ -894,6 +943,17 @@ CA_UNIVERSES: dict[str, str] = {
     "US CDRs (CAD Hedged)": "uscdrs",
 }
 
+# Combined two-market universe: TSX Composite + Nifty 500 constituents in
+# one ranking pool (top-N across both). Prices live in the generated
+# data/merged_stocks/ dir as IN_/CA_-prefixed symlinks into the two
+# source dirs in their NATIVE currencies (Rs and CAD columns mixed --
+# returns are averaged across markets, FX moves are not modelled; see
+# build_merged_stock_data). No single broker can execute it (two
+# markets), so order placement stays disabled for this universe.
+MERGED_UNIVERSES: dict[str, str] = {
+    "Canada + Nifty 500": "canadanifty500",
+}
+
 # Every universe the Universe selectors offer, ordered so each US index sits
 # right after the NSE index it matches. NSE_UNIVERSES is kept as its own dict
 # (the Swing page deliberately offers only those -- its intraday data is
@@ -907,6 +967,7 @@ for _label, _key in NSE_UNIVERSES.items():
         UNIVERSES["S&P 500"] = US_UNIVERSES["S&P 500"]
         UNIVERSES["Canada 500"] = CA_UNIVERSES["Canada 500"]
         UNIVERSES["US CDRs (CAD Hedged)"] = CA_UNIVERSES["US CDRs (CAD Hedged)"]
+        UNIVERSES["Canada + Nifty 500"] = MERGED_UNIVERSES["Canada + Nifty 500"]
 del _label, _key
 
 # Benchmark index file per universe -- only the four paired universes get
@@ -920,6 +981,10 @@ BENCHMARK_FILES: dict[str, str] = {
     "S&P 500": "SP500.csv",
     "Canada 500": "TSX.csv",
     "US CDRs (CAD Hedged)": "SP500H.csv",
+    # Synthetic 50/50 average of the TSX Composite and Nifty 500 levels
+    # (each normalised to 100 at the common start) -- see
+    # data/index/CANADANIFTY500.csv.
+    "Canada + Nifty 500": "CANADANIFTY500.csv",
 }
 DEFAULT_BENCHMARK_FILE = "NIFTY500.csv"
 _BENCHMARK_LABELS: dict[str, str] = {v: k for k, v in BENCHMARK_FILES.items()}
@@ -928,6 +993,7 @@ _BENCHMARK_LABELS: dict[str, str] = {v: k for k, v in BENCHMARK_FILES.items()}
 # accurately in benchmark contexts (charts/KPIs).
 _BENCHMARK_LABELS["TSX.csv"] = "S&P/TSX Composite"
 _BENCHMARK_LABELS["SP500H.csv"] = "S&P 500 CAD Hedged (XSP)"
+_BENCHMARK_LABELS["CANADANIFTY500.csv"] = "Canada + Nifty 500 (TSX/Nifty avg)"
 
 
 def is_us_universe(name: str) -> bool:
@@ -944,16 +1010,26 @@ def is_ca_universe(name: str) -> bool:
     return name in CA_UNIVERSES
 
 
+def is_merged_universe(name: str) -> bool:
+    """True for the combined Canada + Nifty 500 universe -- prices from
+    both source dirs (generated merged dir), India-only overlays off,
+    and no single-broker order execution (two markets)."""
+    return name in MERGED_UNIVERSES
+
+
 def is_non_india_universe(name: str) -> bool:
-    """True for every non-NSE universe (US + Canada) -- the condition under
-    which the India-specific overlays (PIT membership calendar, GOLDBEES
-    regime, MTF leverage, India cost/tax simulation) are unavailable."""
-    return is_us_universe(name) or is_ca_universe(name)
+    """True for every non-NSE universe (US + Canada + combined) -- the
+    condition under which the India-specific overlays (PIT membership
+    calendar, GOLDBEES regime, MTF leverage, India cost/tax simulation)
+    are unavailable."""
+    return is_us_universe(name) or is_ca_universe(name) or is_merged_universe(name)
 
 
 def market_for_universe(name: str) -> str:
-    """"IN" / "US" / "CA" -- drives price directory, currency and which
-    ensure_*_stock_data bootstrap a page should call."""
+    """"IN" / "US" / "CA" / "MERGED" -- drives price directory, currency
+    and which ensure_*_stock_data bootstrap a page should call."""
+    if is_merged_universe(name):
+        return "MERGED"
     if is_us_universe(name):
         return "US"
     if is_ca_universe(name):
@@ -962,8 +1038,10 @@ def market_for_universe(name: str) -> str:
 
 
 def currency_for_universe(name: str) -> str:
-    """Trading currency label for a universe's prices ("Rs" for NSE)."""
-    return {"US": "USD", "CA": "CAD"}.get(market_for_universe(name), "Rs")
+    """Trading currency label for a universe's prices ("Rs" for NSE).
+    The combined universe displays CAD (its prices stay in native Rs/CAD
+    per column -- see MERGED_UNIVERSES)."""
+    return {"US": "USD", "CA": "CAD", "MERGED": "CAD"}.get(market_for_universe(name), "Rs")
 
 
 def default_min_price_for_universe(name: str) -> float:
@@ -975,12 +1053,20 @@ def default_min_price_for_universe(name: str) -> float:
     arbitrarily exclude them for years."""
     if name == "US CDRs (CAD Hedged)":
         return 0.0
+    if is_merged_universe(name):
+        # One numeric threshold across Rs and CAD columns is meaningless
+        # (Rs 10 ~ CAD 0.16), so the merged universe defaults to no
+        # minimum-price filter; users can still set one numerically.
+        return 0.0
     return 10.0 if market_for_universe(name) == "IN" else 1.0
 
 
 def stocks_dir_for_universe(name: str) -> Path:
     """Price directory for a universe: data/us_stocks/ for US universes,
-    data/ca_stocks/ for Canadian ones, data/stocks/ for everything NSE."""
+    data/ca_stocks/ for Canadian ones, data/merged_stocks/ for the
+    combined universe, data/stocks/ for everything NSE."""
+    if is_merged_universe(name):
+        return MERGED_STOCKS_DIR
     if is_us_universe(name):
         return US_STOCKS_DIR
     if is_ca_universe(name):
@@ -995,6 +1081,17 @@ def ensure_stock_data_for_universe(name: str) -> bool:
     ones are the tolerant optional add-ons. Returns True if usable price
     files are available afterwards."""
     market = market_for_universe(name)
+    if market == "MERGED":
+        _in_ok = False
+        try:
+            ensure_stock_data()
+            _in_ok = any(STOCKS_DIR.glob("*.csv"))
+        except Exception:
+            _in_ok = False
+        _ca_ok = ensure_ca_stock_data()
+        if not (_in_ok and _ca_ok):
+            return False
+        return build_merged_stock_data()
     if market == "US":
         return ensure_us_stock_data()
     if market == "CA":

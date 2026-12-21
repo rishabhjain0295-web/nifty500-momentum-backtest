@@ -54,6 +54,7 @@ from backtest_engine import (
     default_min_price_for_universe,
     ensure_stock_data_for_universe,
     is_ca_universe,
+    is_merged_universe,
     is_non_india_universe,
     is_us_universe,
     perf_stats,
@@ -145,7 +146,7 @@ def _connected_broker_holdings(universe_label: str):
     in session_state for 60s (the Refresh button / order execution clears
     the cache) so slider drags don't hammer the broker API.
     """
-    if is_us_universe(universe_label):
+    if is_us_universe(universe_label) or is_merged_universe(universe_label):
         return None, "", None
     _is_ca = is_ca_universe(universe_label)
     _client_key = "snap_client" if _is_ca else "kotak_client"
@@ -1442,18 +1443,24 @@ with st.sidebar:
              "(~220 names -- Canada has no 500-stock index) plus ~40 TSX-listed CAD-hedged "
              "CDRs on US megacaps (NVDA, AAPL, MSFT, ...; listings from 2022), priced in CAD "
              "and benchmarked to the TSX Composite. US CDRs (CAD Hedged) next to it is the "
-             "CDR-only pool (~40 names), benchmarked to XSP (S&P 500 hedged to CAD)."
+             "CDR-only pool (~40 names), benchmarked to XSP (S&P 500 hedged to CAD). "
+             "'Canada + Nifty 500' merges the TSX Composite and Nifty 500 constituent pools "
+             "into one ranking (top N across both, IN_/CA_-prefixed symbols, prices in native "
+             "Rs/CAD -- returns are averaged across markets, FX is not modelled), benchmarked "
+             "to a 50/50 TSX/Nifty average; it has no single-broker execution."
     )
     is_us = is_us_universe(universe_label)
     is_ca = is_ca_universe(universe_label)
-    is_non_india = is_us or is_ca
+    is_non_india = is_us or is_ca or is_merged_universe(universe_label)
     stocks_dir = stocks_dir_for_universe(universe_label)
     bench_file = benchmark_file_for_universe(universe_label)
     bench_label = benchmark_label_for_universe(universe_label)
     _ccy = currency_for_universe(universe_label)  # Rs (NSE) / USD (US) / CAD (Canada) for all money labels below
     market_data_ok = True
     if is_non_india:
-        _dl_script = "scripts/download_us_data.py" if is_us else "scripts/download_ca_data.py"
+        _dl_script = ("scripts/download_us_data.py" if is_us else
+                      "scripts/download_ca_data.py" if is_ca else
+                      "scripts/download_ca_data.py + the Nifty 500 download")
         _dl_zip = "us_stocks.zip" if is_us else "ca_stocks.zip"
         with st.spinner(f"Fetching {stocks_dir.name} price data (first run only)..."):
             market_data_ok = ensure_stock_data_for_universe(universe_label)
@@ -1733,7 +1740,7 @@ with st.sidebar:
     max_debt_ratio_pct = None
     debt_metric = "Debt / Equity"
     debt_ratio_series = None
-    if universe_label == "Canada 500":
+    if universe_label in ("Canada 500", "Canada + Nifty 500"):
         sync_shared_widget("app_debt_filter", "flt_shared_debt_filter", False)
         use_debt_filter = st.checkbox(
             "Debt-ratio filter (Canada 500)", value=False, key="app_debt_filter",
@@ -1761,6 +1768,10 @@ with st.sidebar:
                 help="Only names at or below this % pass (e.g. 20 = debt/assets <= 20%)."
             )
             debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
+            if is_merged_universe(universe_label):
+                # Merged columns are CA_-prefixed; reindex the bare TSX
+                # ratios onto them (IN_ names stay NaN = exempt).
+                debt_ratio_series.index = [f"CA_{s}" for s in debt_ratio_series.index]
             _n_pass = int((debt_ratio_series <= max_debt_ratio_pct).sum())
             st.caption(
                 f"{_n_pass} of {len(debt_ratio_series)} TSX names with data pass "
@@ -2180,8 +2191,8 @@ _action_l, _action_r = st.columns([1, 1])
 with _action_l:
     if st.button(f"📋 Place orders ({_broker_label})", key="place_orders_btn",
                  width="stretch",
-                 disabled=is_us_universe(universe_label) or last_holdings == ["GOLD"]
-                          or not complete_holdings,
+                 disabled=is_us_universe(universe_label) or is_merged_universe(universe_label)
+                          or last_holdings == ["GOLD"] or not complete_holdings,
                  help="Connect to this universe's broker, preview live holdings vs the "
                       "current target in one table, then queue the sell/buy orders."):
         # Fresh diff every time the dialog is (re)opened.
@@ -2215,7 +2226,10 @@ with _action_l:
             )
     elif st.session_state.get("show_kotak_dialog"):
         st.session_state["show_kotak_dialog"] = False
-    if is_us_universe(universe_label):
+    if is_merged_universe(universe_label):
+        st.caption("Combined Canada + Nifty 500 spans two brokers/markets — no single-broker "
+                   "execution; use the CSV order lists (All trades → Download) per market.")
+    elif is_us_universe(universe_label):
         st.caption("US universes use the Manual page / CSV order lists.")
 with _action_r:
     if st.button("🔄 Refresh price data to latest", width="stretch",
@@ -2782,7 +2796,7 @@ with tab_portfolio:
     # Broker Holdings page and the Place-orders dialogs share the same
     # session_state clients and saved creds, so connecting in any of them
     # counts here.
-    if not is_us_universe(universe_label):
+    if not is_us_universe(universe_label) and not is_merged_universe(universe_label):
         _port_is_ca = is_ca_universe(universe_label)
         _port_client_key = "snap_client" if _port_is_ca else "kotak_client"
         _port_client = st.session_state.get(_port_client_key)
@@ -3117,7 +3131,8 @@ with tab_portfolio:
                 _asof = (f"As of {actual_last.date()} ({actual_last.day_name()}; "
                          f"week ending {last_date.date()} {last_date.day_name()})"
                          if is_weekly else f"As of {actual_last.date()}")
-                if _broker_holdings is None and not is_us_universe(universe_label):
+                if (_broker_holdings is None and not is_us_universe(universe_label)
+                        and not is_merged_universe(universe_label)):
                     st.caption("Not connected to a broker — showing the strategy target. "
                                "Use the connect / account controls above (or **Place "
                                "orders**) to sync live broker holdings into this section.")

@@ -32,6 +32,7 @@ from backtest_engine import (
     default_min_price_for_universe,
     ensure_stock_data_for_universe,
     is_ca_universe,
+    is_merged_universe,
     is_us_universe,
     run_backtest,
     stocks_dir_for_universe,
@@ -86,7 +87,7 @@ with st.sidebar:
     )
     is_us = is_us_universe(universe_label)
     is_ca = is_ca_universe(universe_label)
-    is_non_india = is_us or is_ca
+    is_non_india = is_us or is_ca or is_merged_universe(universe_label)
     stocks_dir = stocks_dir_for_universe(universe_label)
     ccy = currency_for_universe(universe_label)  # Rs (NSE) / USD (US) / CAD (Canada) for all money labels
     market_data_ok = True

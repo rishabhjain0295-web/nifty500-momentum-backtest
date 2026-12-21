@@ -12,7 +12,7 @@ dialogs): tagged names are excluded from rebalance order lists entirely.
 import pandas as pd
 import streamlit as st
 
-from backtest_engine import UNIVERSES, currency_for_universe, is_ca_universe, is_us_universe
+from backtest_engine import UNIVERSES, currency_for_universe, is_ca_universe, is_merged_universe, is_us_universe
 from brokers import get_broker
 from streamlit_cache import _save_universe_choice, sync_universe_widget
 
@@ -36,10 +36,11 @@ with st.sidebar:
              "Canada 500 / US CDRs (CAD Hedged) use SnapTrade to Wealthsimple.",
     )
 
-if is_us_universe(universe_label):
-    st.info("US universes (S&P 500 / NASDAQ-100) have no broker connection yet — "
-            "use the Manual page / CSV order lists for those. Switch to an Indian "
-            "universe (Kotak Neo) or Canada 500 (SnapTrade/Wealthsimple) to view live holdings.")
+if is_us_universe(universe_label) or is_merged_universe(universe_label):
+    st.info("US universes (S&P 500 / NASDAQ-100) and the combined Canada + Nifty 500 "
+            "universe have no single broker connection — use the Manual page / CSV "
+            "order lists for those (per market for the combined universe). Switch to an "
+            "Indian universe (Kotak Neo) or Canada 500 (SnapTrade/Wealthsimple) to view live holdings.")
     st.stop()
 
 _is_snap = is_ca_universe(universe_label)
