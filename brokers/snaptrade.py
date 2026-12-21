@@ -299,6 +299,22 @@ class SnapTradeClient:
             parts.append(f"{cur} {bal_amt:,.0f}" if cur else f"{bal_amt:,.0f}")
         return " · ".join(parts)
 
+    def _persist_account_id(self, account_id) -> None:
+        """Remember the last-selected account in the saved creds (merged
+        with whatever is already on disk -- never session-only creds, so
+        an empty session dict can't wipe the saved keys). No-op once this
+        client instance has persisted the same id."""
+        aid = str(account_id or "")
+        if not aid or getattr(self, "_persisted_account_id", None) == aid:
+            return
+        self._persisted_account_id = aid
+        try:
+            disk = load_creds_cache()
+            if str(disk.get("ST_ACCOUNT_ID") or "") != aid:
+                save_creds_cache({**disk, "ST_ACCOUNT_ID": aid})
+        except Exception:
+            pass
+
     def _resolve_account_id(self) -> str | None:
         accounts = self.get_accounts()
         if not accounts:
@@ -312,6 +328,10 @@ class SnapTradeClient:
             _mine = self._balance_amount(by_id[str(self.account_id)])
             _best_amt = max((self._balance_amount(a) or 0.0) for a in accounts)
             if _mine is None or _mine > 0 or not _best_amt:
+                # Explicit/last-selected account: make sure it is the one
+                # persisted on disk (covers selections made via selectors
+                # that only set client.account_id in memory).
+                self._persist_account_id(self.account_id)
                 return str(self.account_id)
         def _score(a: dict):
             blob = json.dumps(a).lower()
@@ -320,6 +340,9 @@ class SnapTradeClient:
             return (ws, inv, self._balance_amount(a) or 0.0)
         chosen = max(accounts, key=_score)
         self.account_id = str(chosen.get("id"))
+        # Persist the auto-choice too, so the next session resolves to the
+        # same account instead of re-deciding (and possibly flipping).
+        self._persist_account_id(self.account_id)
         return self.account_id
 
     def get_holdings(self) -> dict[str, Holding]:

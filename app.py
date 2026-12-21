@@ -1171,7 +1171,8 @@ def _snaptrade_orders_dialog(target, asof_date, n_stocks, capital, rank_info=Non
                                index=list(_acc_labels).index(_cur_label))
         if _acc_labels[_picked] != str(client._resolve_account_id()):
             client.account_id = _acc_labels[_picked]
-            _merged = {**(st.session_state.get("snap_creds") or {}), "ST_ACCOUNT_ID": client.account_id}
+            _merged = {**_snap_load_creds(), **(st.session_state.get("snap_creds") or {}),
+                       "ST_ACCOUNT_ID": client.account_id}
             st.session_state["snap_creds"] = _merged
             _snap_save_creds(_merged)
             client._accounts_cache = None
@@ -2751,8 +2752,10 @@ with tab_portfolio:
                             except Exception:
                                 pass
                             try:
+                                from brokers.snaptrade import load_creds_cache as _port_snap_load2
                                 from brokers.snaptrade import save_creds_cache as _port_snap_save
-                                _merged = {**(st.session_state.get("snap_creds") or {}),
+                                _merged = {**_port_snap_load2(),
+                                           **(st.session_state.get("snap_creds") or {}),
                                            "ST_ACCOUNT_ID": _port_client.account_id}
                                 st.session_state["snap_creds"] = _merged
                                 _port_snap_save(_merged)
@@ -2989,13 +2992,22 @@ with tab_portfolio:
         _bdf["Weight %"] = (_bdf["Market value"] / _btotal * 100) if _btotal > 0 else 0.0
         _bdf = _bdf[["Symbol", "Qty", "Avg cost", "Last price", "Market value",
                      "P&L vs avg", "Weight %", "Rank", "Zone", "In target", "Do not trade"]]
+        _bpnl = _bdf["P&L vs avg"].sum(skipna=True)
+        _bunpriced = int(_bdf["Market value"].isna().sum())
+        _tm1, _tm2, _tm3 = st.columns(3)
+        _tm1.metric("Total value (holdings)", f"{_ccy} {_btotal:,.0f}")
+        _tm2.metric("Positions", f"{len(_bdf)}")
+        _tm3.metric("P&L vs avg cost",
+                    f"{_ccy} {_bpnl:,.0f}" if pd.notna(_bpnl) else "—")
         st.caption(
             f"Live holdings in **{_broker_label}** (actual broker positions, refreshed "
             f"at most every 60s; Last price is the broker-reported price in the "
-            f"holdings payload) · total {_ccy} {_btotal:,.0f} · "
+            f"holdings payload) · "
             f"{int((_bdf['In target'] == 'Yes').sum())} of {len(_bdf)} are in the "
             "current strategy target. Rank/Zone from the backtest's last ranking. "
             "Tag do-not-trade names in Place orders or the Broker Holdings page."
+            + (f" {_bunpriced} position(s) have no broker price and are excluded "
+               "from the total." if _bunpriced else "")
         )
         st.dataframe(
             _bdf.style.format({
