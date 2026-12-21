@@ -199,6 +199,15 @@ def _connected_broker_holdings(universe_label: str):
                     pass
     if client is None:
         return None, _label, None
+    # Place-orders dialog open (show flag still set on runs where the dialog
+    # was actually called): the dialog owns all broker calls then. Making
+    # our own holdings call here too doubles API pressure (429s) and any
+    # failure must never evict the shared client the dialog is using.
+    if st.session_state.get("show_kotak_dialog"):
+        _dc = st.session_state.get(_cache_key) or {}
+        if _dc.get("client_key") == _client_key and _dc.get("holdings") is not None:
+            return _dc["holdings"], _dc.get("label") or _label, None
+        return None, _label, None
     _acct = ""
     if _is_ca:
         try:
@@ -214,10 +223,17 @@ def _connected_broker_holdings(universe_label: str):
     try:
         _holdings = client.get_holdings()
     except Exception as _e:
-        st.session_state.pop(_client_key, None)
-        st.session_state.pop(_cache_key, None)
+        # NEVER evict the shared session client here: transient failures
+        # (429 rate-limit, network blips) are routine and the Place-orders
+        # dialog owns auth eviction via its force-reauth paths. Evicting
+        # here bounced the dialog back to its auth form on any click and,
+        # with restore-once-per-session, stranded the user until a manual
+        # Save & Test. Serve the stale cache if we have one instead.
+        _stale = st.session_state.get(_cache_key) or {}
+        if _stale.get("client_key") == _client_key and _stale.get("holdings") is not None:
+            return _stale["holdings"], _stale.get("label") or _label, None
         return None, _label, (f"{_label} holdings fetch failed ({_e}) — showing the "
-                              "strategy target instead. Reconnect via Place orders.")
+                              "strategy target instead; will retry on next sync.")
     if _is_ca:
         try:
             for _a in client.get_accounts():
