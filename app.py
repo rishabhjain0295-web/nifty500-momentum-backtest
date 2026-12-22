@@ -1480,9 +1480,8 @@ with st.sidebar:
                 f"Prices are in {currency_for_universe(universe_label)}, from data/{stocks_dir.name}/ -- "
                 "a separate dataset from the Indian stocks, loaded only for this universe."
                 if is_non_india else
-                "If this universe includes stocks outside the Nifty 500 (e.g. Microcap 250), turn "
-                "off 'Enforce point-in-time index membership' below, or they'll also need to have "
-                "been a Nifty 500 constituent at each rebalance date to be picked."
+                "Point-in-time membership below applies to the Nifty 500 universe only; this "
+                "universe uses its current-constituents snapshot across all history."
             )
         )
 
@@ -1846,14 +1845,16 @@ with st.sidebar:
         args=("app_min_price", universe_label),
     )
     use_membership_filter = st.checkbox(
-        "Enforce point-in-time index membership", value=True, disabled=is_non_india,
+        "Enforce point-in-time index membership", value=True,
+        disabled=is_non_india or universe_label != "Nifty 500",
         help="If off, every stock ever downloaded is treated as always investable "
              "(survivorship-biased). If on, only stocks that were actually Nifty 500 "
              "constituents as of each rebalance date are eligible. This calendar is "
-             "Nifty 500-only, so it's unavailable for non-Indian universes (they use a "
-             "current-constituents snapshot -- see the Universe selector above)."
+             "Nifty 500-only, so the toggle only applies to the Nifty 500 universe "
+             "(every other universe uses its current-constituents snapshot -- applying "
+             "the Nifty 500 calendar there would silently drop non-Nifty-500 names)."
     )
-    if is_non_india:
+    if is_non_india or universe_label != "Nifty 500":
         use_membership_filter = False
     log_scale = st.checkbox("Log scale equity curve", value=True)
 
@@ -2093,7 +2094,7 @@ monthly_prices = cached_load_prices(price_col, price_freq, stocks_dir)
 monthly_prices = drop_incomplete_periods(monthly_prices)
 
 membership = None
-if use_membership_filter and not is_non_india:
+if use_membership_filter and not is_non_india and universe_label == "Nifty 500":
     membership = cached_load_membership(
         tuple(monthly_prices.index.values), tuple(monthly_prices.columns)
     )

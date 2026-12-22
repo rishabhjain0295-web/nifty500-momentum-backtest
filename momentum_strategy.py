@@ -62,7 +62,7 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
     # if a saved config has the toggle on.
     membership = (
         load_membership_matrix(monthly_prices.index, monthly_prices.columns)
-        if parameters.get("use_membership_filter") and not is_us else None
+        if parameters.get("use_membership_filter") and not is_us and universe == "Nifty 500" else None
     )
     allowed_symbols = (
         None if universe == "Nifty 500"
