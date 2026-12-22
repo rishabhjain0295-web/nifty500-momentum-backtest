@@ -78,6 +78,7 @@ from streamlit_cache import (
     cached_load_benchmark,
     cached_load_ca_debt_ratios,
     cached_load_ebitda_wide,
+    cached_load_in_debt_ratios,
     cached_load_daily_prices,
     cached_load_gold,
     cached_load_membership,
@@ -1734,24 +1735,25 @@ with st.sidebar:
                  "52-week high today -- a genuine new high, not just close to one.",
         )
 
-    # Balance-sheet debt screen (Canada 500 only): latest-annual debt ratio
-    # from data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py).
-    # TSX primary listings only -- CDRs and names without data are exempt.
+    # Balance-sheet debt screen (all non-US universes): latest-annual debt
+    # ratio from data/fundamentals/{ca,in}_debt_ratio.csv (Yahoo balance
+    # sheets via scripts/download_{ca,in}_debt_fundamentals.py). Names
+    # without data (CDRs, Yahoo gaps) are exempt.
     use_debt_filter = False
     max_debt_ratio_pct = None
     debt_metric = "Debt / Equity"
     debt_ratio_series = None
-    if universe_label == "Canada 500" or is_merged_universe(universe_label):
+    if not is_us_universe(universe_label):
         sync_shared_widget("app_debt_filter", "flt_shared_debt_filter", False)
         use_debt_filter = st.checkbox(
-            "Debt-ratio filter (Canada 500)", value=False, key="app_debt_filter",
+            "Debt-ratio filter", value=False, key="app_debt_filter",
             on_change=_save_shared_choice, args=("app_debt_filter", "flt_shared_debt_filter"),
-            help="Excludes TSX names whose latest-annual debt ratio is at/above the "
-                 "threshold below, before ranking. CDRs and names without balance-sheet "
-                 "data are exempt (fail-open). Current snapshot applied across all "
-                 "history, like the universe lists -- not point-in-time fundamentals. "
-                 "Off by default in both Monthly and Weekly modes -- turn on to apply. "
-                 "The same toggle drives the ranking in the All trades section."
+            help="Excludes names whose latest-annual debt ratio is at/above the "
+                 "threshold below, before ranking (Debt / Equity by default). Names "
+                 "without balance-sheet data are exempt (fail-open). Current snapshot "
+                 "applied across all history, like the universe lists -- not "
+                 "point-in-time fundamentals. Off by default in both Monthly and "
+                 "Weekly modes -- turn on to apply."
         )
         if use_debt_filter:
             sync_shared_widget("app_debt_metric", "flt_shared_debt_metric", "Debt / Equity")
@@ -1768,15 +1770,22 @@ with st.sidebar:
                 on_change=_save_shared_choice, args=("app_debt_pct", "flt_shared_debt_pct"),
                 help="Only names at or below this % pass (e.g. 20 = debt/assets <= 20%)."
             )
-            debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
             if is_merged_universe(universe_label):
-                # Merged columns are CA_-prefixed; reindex the bare TSX
-                # ratios onto them (IN_ names stay NaN = exempt).
-                debt_ratio_series.index = [f"CA_{s}" for s in debt_ratio_series.index]
+                # Combined prefixed series: CA leg from the CA file, IN leg
+                # from the IN file (merged columns are IN_/CA_-prefixed).
+                _ca_ratios = cached_load_ca_debt_ratios(debt_metric)
+                _ca_ratios.index = [f"CA_{s}" for s in _ca_ratios.index]
+                _in_ratios = cached_load_in_debt_ratios(debt_metric)
+                _in_ratios.index = [f"IN_{s}" for s in _in_ratios.index]
+                debt_ratio_series = pd.concat([_ca_ratios, _in_ratios])
+            elif is_ca_universe(universe_label):
+                debt_ratio_series = cached_load_ca_debt_ratios(debt_metric)
+            else:
+                debt_ratio_series = cached_load_in_debt_ratios(debt_metric)
             _n_pass = int((debt_ratio_series <= max_debt_ratio_pct).sum())
             st.caption(
-                f"{_n_pass} of {len(debt_ratio_series)} TSX names with data pass "
-                f"{debt_metric} < {max_debt_ratio_pct:g}%; CDRs/no-data names are exempt."
+                f"{_n_pass} of {len(debt_ratio_series)} names with data pass "
+                f"{debt_metric} < {max_debt_ratio_pct:g}%; no-data names are exempt."
             )
 
     # EBITDA QoQ growth screen (India + Canada data via Yahoo quarterly

@@ -1384,18 +1384,28 @@ DEBT_METRICS: dict[str, str] = {
 }
 
 
-def load_ca_debt_ratios(metric: str = "Debt / Equity") -> pd.Series:
-    """Latest-annual debt ratio (in PERCENT) per TSX symbol from
-    data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py),
-    for one of DEBT_METRICS' keys. Empty Series if the file hasn't been
-    downloaded yet (the filter then exempts everything -- fail-open)."""
-    f = FUNDAMENTALS_DIR / "ca_debt_ratio.csv"
+def _load_debt_ratios_file(fname: str, metric: str) -> pd.Series:
+    f = FUNDAMENTALS_DIR / fname
     if not f.exists():
         return pd.Series(dtype=float)
     df = pd.read_csv(f, dtype={"Symbol": str}, keep_default_na=False)
     col = DEBT_METRICS[metric]
     s = pd.to_numeric(df[col], errors="coerce")
     return pd.Series(s.values, index=df["Symbol"].str.strip()).dropna()
+
+
+def load_ca_debt_ratios(metric: str = "Debt / Equity") -> pd.Series:
+    """Latest-annual debt ratio (in PERCENT) per TSX symbol from
+    data/fundamentals/ca_debt_ratio.csv (scripts/download_ca_fundamentals.py),
+    for one of DEBT_METRICS' keys. Empty Series if the file hasn't been
+    downloaded yet (the filter then exempts everything -- fail-open)."""
+    return _load_debt_ratios_file("ca_debt_ratio.csv", metric)
+
+
+def load_in_debt_ratios(metric: str = "Debt / Equity") -> pd.Series:
+    """Same, for Indian names from data/fundamentals/in_debt_ratio.csv
+    (scripts/download_in_debt_fundamentals.py)."""
+    return _load_debt_ratios_file("in_debt_ratio.csv", metric)
 
 
 def load_ebitda_wide() -> pd.DataFrame:
