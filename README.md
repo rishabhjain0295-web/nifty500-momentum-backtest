@@ -105,14 +105,17 @@ sidebar filters as the backtest.
 | **Canada 500**     | S&P 500      | S&P/TSX Composite (`^GSPTSE`) | `tsxcomposite.csv` (~260*) | `ca_stocks/*.csv`   |
 | **US CDRs (CAD Hedged)** | —    | S&P 500 CAD Hedged (XSP.TO) | `uscdrs.csv` (~40) | `ca_stocks/*.csv`   |
 | **Canada + Nifty 500** | TSX + Nifty 500 combined | TSX/Nifty 50-50 avg (`CANADANIFTY500.csv`) | `canadanifty500.csv` (760) | `merged_stocks/*.csv` (generated `IN_`/`CA_` symlinks into `stocks/` + `ca_stocks/`) |
+| **Canada + Nifty Total Market** | TSX + Nifty Total Market combined | TSX/Total-Market 50-50 avg (`CANADANIFTYTOTAL.csv`, from 2005) | `canadaniftytotal.csv` (1,011) | `merged_stocks/*.csv` (same generated dir) |
 
-**Canada + Nifty 500** merges the TSX Composite and Nifty 500 constituent pools into one
-ranking (top N across both, `IN_`/`CA_`-prefixed symbols) with the same sidebar filters as
-every other universe (frequency, lookbacks, ranking/volatility/sanity/52-week screens,
-debt screen on the Canadian leg, exit band, stoploss/T+1). Prices stay in native Rs/CAD per
-column, so returns are averaged across markets and FX moves are not modelled; the
-minimum-price filter defaults to 0 (one numeric threshold across Rs/CAD is meaningless).
-The benchmark is a synthetic 50/50 average of the TSX and Nifty 500 levels. There is no
+**Canada + Nifty 500** and **Canada + Nifty Total Market** merge the TSX Composite with the
+Nifty 500 (or the wider Nifty Total Market, ~750 names) into one ranking (top N across
+both, `IN_`/`CA_`-prefixed symbols) with the same sidebar filters as every other universe
+(frequency, lookbacks, ranking/volatility/sanity/52-week screens, debt screen on the
+Canadian leg, exit band, stoploss/T+1). Prices stay in native Rs/CAD per column, so returns
+are averaged across markets and FX moves are not modelled; the minimum-price filter
+defaults to 0 (one numeric threshold across Rs/CAD is meaningless). Benchmarks are
+synthetic 50/50 averages of the TSX with the Nifty 500 (from 1998) or Nifty Total Market
+levels (official NSE series from Apr-2005, so that backtest starts in 2005). There is no
 single-broker execution (two markets) — use the CSV order lists per market.
 
 \* Canada has no 500-stock cap-weighted index — “Canada 500” is the S&P/TSX Composite

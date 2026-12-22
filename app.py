@@ -1444,10 +1444,11 @@ with st.sidebar:
              "CDRs on US megacaps (NVDA, AAPL, MSFT, ...; listings from 2022), priced in CAD "
              "and benchmarked to the TSX Composite. US CDRs (CAD Hedged) next to it is the "
              "CDR-only pool (~40 names), benchmarked to XSP (S&P 500 hedged to CAD). "
-             "'Canada + Nifty 500' merges the TSX Composite and Nifty 500 constituent pools "
-             "into one ranking (top N across both, IN_/CA_-prefixed symbols, prices in native "
+             "The combined 'Canada + Nifty 500' / 'Canada + Nifty Total Market' universes merge "
+             "the TSX Composite with the Nifty 500 (or the wider Nifty Total Market) into one "
+             "ranking (top N across both, IN_/CA_-prefixed symbols, prices in native "
              "Rs/CAD -- returns are averaged across markets, FX is not modelled), benchmarked "
-             "to a 50/50 TSX/Nifty average; it has no single-broker execution."
+             "to a 50/50 TSX/Nifty average; they have no single-broker execution."
     )
     is_us = is_us_universe(universe_label)
     is_ca = is_ca_universe(universe_label)
@@ -1740,7 +1741,7 @@ with st.sidebar:
     max_debt_ratio_pct = None
     debt_metric = "Debt / Equity"
     debt_ratio_series = None
-    if universe_label in ("Canada 500", "Canada + Nifty 500"):
+    if universe_label == "Canada 500" or is_merged_universe(universe_label):
         sync_shared_widget("app_debt_filter", "flt_shared_debt_filter", False)
         use_debt_filter = st.checkbox(
             "Debt-ratio filter (Canada 500)", value=False, key="app_debt_filter",
@@ -2159,7 +2160,7 @@ if custom_start_date is not None:
 trade_log_default = sync_portfolio_size_widget("trade_log_capital", universe_label)
 trade_log_capital = st.number_input(
     f"Portfolio size for quantity sizing ({_ccy})", min_value=1_000.0, value=trade_log_default,
-    step=1_000.0 if universe_label == "Canada 500" else 100_000.0, key="trade_log_capital",
+    step=1_000.0 if (universe_label == "Canada 500" or is_merged_universe(universe_label)) else 100_000.0, key="trade_log_capital",
     on_change=_save_portfolio_size_choice, args=("trade_log_capital", universe_label),
     help="Used for trade-log share quantities and as the order-preview fallback "
          "capital. Live broker sizing always uses actual holdings value (cash ignored). "
@@ -2227,7 +2228,7 @@ with _action_l:
     elif st.session_state.get("show_kotak_dialog"):
         st.session_state["show_kotak_dialog"] = False
     if is_merged_universe(universe_label):
-        st.caption("Combined Canada + Nifty 500 spans two brokers/markets — no single-broker "
+        st.caption("Combined Canada + Nifty universes span two brokers/markets — no single-broker "
                    "execution; use the CSV order lists (All trades → Download) per market.")
     elif is_us_universe(universe_label):
         st.caption("US universes use the Manual page / CSV order lists.")

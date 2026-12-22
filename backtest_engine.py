@@ -952,6 +952,10 @@ CA_UNIVERSES: dict[str, str] = {
 # markets), so order placement stays disabled for this universe.
 MERGED_UNIVERSES: dict[str, str] = {
     "Canada + Nifty 500": "canadanifty500",
+    # Same pool shape, wider Indian leg: Nifty Total Market constituents
+    # (~750) instead of the Nifty 500. Benchmark is the 50/50 TSX +
+    # Nifty Total Market average (CANADANIFTYTOTAL.csv, from 2005-04-01).
+    "Canada + Nifty Total Market": "canadaniftytotal",
 }
 
 # Every universe the Universe selectors offer, ordered so each US index sits
@@ -968,6 +972,7 @@ for _label, _key in NSE_UNIVERSES.items():
         UNIVERSES["Canada 500"] = CA_UNIVERSES["Canada 500"]
         UNIVERSES["US CDRs (CAD Hedged)"] = CA_UNIVERSES["US CDRs (CAD Hedged)"]
         UNIVERSES["Canada + Nifty 500"] = MERGED_UNIVERSES["Canada + Nifty 500"]
+        UNIVERSES["Canada + Nifty Total Market"] = MERGED_UNIVERSES["Canada + Nifty Total Market"]
 del _label, _key
 
 # Benchmark index file per universe -- only the four paired universes get
@@ -985,6 +990,7 @@ BENCHMARK_FILES: dict[str, str] = {
     # (each normalised to 100 at the common start) -- see
     # data/index/CANADANIFTY500.csv.
     "Canada + Nifty 500": "CANADANIFTY500.csv",
+    "Canada + Nifty Total Market": "CANADANIFTYTOTAL.csv",
 }
 DEFAULT_BENCHMARK_FILE = "NIFTY500.csv"
 _BENCHMARK_LABELS: dict[str, str] = {v: k for k, v in BENCHMARK_FILES.items()}
@@ -994,6 +1000,7 @@ _BENCHMARK_LABELS: dict[str, str] = {v: k for k, v in BENCHMARK_FILES.items()}
 _BENCHMARK_LABELS["TSX.csv"] = "S&P/TSX Composite"
 _BENCHMARK_LABELS["SP500H.csv"] = "S&P 500 CAD Hedged (XSP)"
 _BENCHMARK_LABELS["CANADANIFTY500.csv"] = "Canada + Nifty 500 (TSX/Nifty avg)"
+_BENCHMARK_LABELS["CANADANIFTYTOTAL.csv"] = "Canada + Nifty Total Market (TSX/TM avg)"
 
 
 def is_us_universe(name: str) -> bool:
