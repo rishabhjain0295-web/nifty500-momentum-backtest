@@ -19,6 +19,7 @@ from backtest_engine import (
     load_benchmark,
     load_ca_debt_ratios,
     load_correction_instrument_daily,
+    load_ebitda_wide,
     load_current_universe,
     load_daily_ohlc,
     load_daily_prices,
@@ -64,6 +65,11 @@ def cached_load_daily_prices(price_col: str, stocks_dir: Path = STOCKS_DIR) -> t
 @st.cache_data(show_spinner="Loading Canada debt-ratio data...")
 def cached_load_ca_debt_ratios(metric: str) -> pd.Series:
     return load_ca_debt_ratios(metric)
+
+
+@st.cache_data(show_spinner="Loading quarterly EBITDA data...")
+def cached_load_ebitda_wide() -> pd.DataFrame:
+    return load_ebitda_wide()
 
 
 @st.cache_data(show_spinner="Loading point-in-time membership calendar...")

@@ -1208,6 +1208,42 @@ def compute_52week_high(daily_prices: pd.DataFrame, as_of_date: pd.Timestamp, lo
     return window.max()
 
 
+EBITDA_LAG_DAYS = 45
+
+
+def ebitda_qoq_growth(ebitda_wide: pd.DataFrame, as_of_date: pd.Timestamp,
+                      columns) -> pd.Series:
+    """Latest-reported-quarter EBITDA growth vs the prior reported quarter,
+    in percent, per symbol -- point-in-time: only quarters ENDED at least
+    EBITDA_LAG_DAYS before as_of_date count (filing delay), using each
+    symbol's own last two reported (non-NaN) quarters, so off-cycle fiscal
+    calendars align per name. Growth = (cur - prev) / |prev| * 100 when
+    prev > 0; NaN (exempt) when fewer than two quarters are available or
+    the prior quarter was <= 0 (growth off a non-positive base is not
+    meaningful). ebitda_wide: index=period_end, columns=symbols matching
+    `columns`."""
+    cutoff = pd.Timestamp(as_of_date) - pd.Timedelta(days=EBITDA_LAG_DAYS)
+    idx = ebitda_wide.index
+    out = {}
+    sub = ebitda_wide.loc[idx[idx <= cutoff]]
+    if len(sub) == 0:
+        return pd.Series(dtype=float, index=columns)
+    vals = sub.to_numpy(dtype=float)
+    for j, sym in enumerate(sub.columns):
+        if sym not in columns:
+            continue
+        col = vals[:, j]
+        seen: list[float] = []
+        for v in col[::-1]:
+            if v == v:  # not NaN
+                seen.append(v)
+                if len(seen) == 2:
+                    break
+        if len(seen) == 2 and seen[1] > 0:
+            out[sym] = (seen[0] - seen[1]) / abs(seen[1]) * 100.0
+    return pd.Series(out, dtype=float).reindex(columns)
+
+
 def compute_momentum_ranking(
     monthly_prices: pd.DataFrame,
     membership: pd.DataFrame | None,
@@ -1223,6 +1259,8 @@ def compute_momentum_ranking(
     max_drawdown_from_52w_high_pct: float | None = None,
     debt_ratio_series: pd.Series | None = None,
     max_debt_ratio_pct: float | None = None,
+    ebitda_wide: pd.DataFrame | None = None,
+    min_ebitda_qoq_growth_pct: float | None = None,
 ) -> pd.Series | None:
     """Trailing lookback_months return (skipping the most recent skip_months)
     for every stock eligible as of as_of_date, sorted descending (first
@@ -1327,6 +1365,14 @@ def compute_momentum_ranking(
         ratios = debt_ratio_series.reindex(monthly_prices.columns)
         eligible &= ratios.isna() | (ratios <= max_debt_ratio_pct)
 
+    if ebitda_wide is not None and min_ebitda_qoq_growth_pct is not None:
+        # EBITDA QoQ growth screen (latest reported quarter vs prior, with
+        # a 45-day filing lag -- see ebitda_qoq_growth). Names with no
+        # usable EBITDA history (banks often report none, periods before
+        # the fetched window) are EXEMPT (fail-open), same as debt ratios.
+        _growth = ebitda_qoq_growth(ebitda_wide, as_of_date, monthly_prices.columns)
+        eligible &= _growth.isna() | (_growth >= min_ebitda_qoq_growth_pct)
+
     score = score[eligible].dropna()
     return score.sort_values(ascending=False)
 
@@ -1350,6 +1396,24 @@ def load_ca_debt_ratios(metric: str = "Debt / Equity") -> pd.Series:
     col = DEBT_METRICS[metric]
     s = pd.to_numeric(df[col], errors="coerce")
     return pd.Series(s.values, index=df["Symbol"].str.strip()).dropna()
+
+
+def load_ebitda_wide() -> pd.DataFrame:
+    """Quarterly EBITDA wide frame (index=period-end, columns
+    "IN_<SYM>"/"CA_<SYM>") from data/fundamentals/ebitda_quarterly.csv
+    (scripts/download_ebitda_fundamentals.py). Empty frame if the file
+    hasn't been downloaded yet (the QoQ screen then exempts everything
+    -- fail-open). Callers reindex/strip prefixes per universe."""
+    f = FUNDAMENTALS_DIR / "ebitda_quarterly.csv"
+    if not f.exists():
+        return pd.DataFrame(dtype=float)
+    df = pd.read_csv(f, dtype={"Symbol": str}, keep_default_na=False, parse_dates=["PeriodEnd"])
+    if df.empty:
+        return pd.DataFrame(dtype=float)
+    df["col"] = df["Market"].str.strip().str.upper() + "_" + df["Symbol"].str.strip().str.upper()
+    df["EBITDA"] = pd.to_numeric(df["EBITDA"], errors="coerce")
+    wide = df.pivot_table(index="PeriodEnd", columns="col", values="EBITDA", aggfunc="last").sort_index()
+    return wide
 
 
 def load_membership_matrix(dates: pd.DatetimeIndex, symbols: pd.Index) -> pd.DataFrame:
@@ -1393,6 +1457,8 @@ def run_backtest(
     max_drawdown_from_52w_high_pct: float | None = None,
     debt_ratio_series: pd.Series | None = None,
     max_debt_ratio_pct: float | None = None,
+    ebitda_wide: pd.DataFrame | None = None,
+    min_ebitda_qoq_growth_pct: float | None = None,
     return_rankings: bool = False,
 ) -> tuple[pd.Series, list[tuple[pd.Timestamp, list[str]]]] | tuple[
         pd.Series, list[tuple[pd.Timestamp, list[str]]], list[tuple[pd.Timestamp, pd.Series]]]:
@@ -1524,6 +1590,8 @@ def run_backtest(
             max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
             debt_ratio_series=debt_ratio_series,
             max_debt_ratio_pct=max_debt_ratio_pct,
+            ebitda_wide=ebitda_wide,
+            min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
         )
         if ranked is None or len(ranked) < n_stocks:
             continue

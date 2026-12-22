@@ -440,6 +440,12 @@ def refresh_universe_lists():
         download_ca_fundamentals.main()
     except Exception as e:
         print(f"  WARNING: CA fundamentals download failed, keeping previous file: {e}")
+    print("Refreshing quarterly EBITDA fundamentals (IN+CA, best-effort)...")
+    try:
+        import download_ebitda_fundamentals
+        download_ebitda_fundamentals.main()
+    except Exception as e:
+        print(f"  WARNING: EBITDA fundamentals download failed, keeping previous file: {e}")
     print("Refreshing F&O eligible list...")
     import get_fno_list
     get_fno_list.main()
