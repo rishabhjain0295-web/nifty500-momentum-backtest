@@ -273,6 +273,40 @@ def topup_ca_hourly(symbols=None):
 
 
 def topup_stocks():
+    # Self-heal missing daily files: symbols newly added to an NSE universe
+    # list (e.g. Nifty Total Market additions like TIMEX/MBAPL) have no
+    # file yet, and the top-up loop below only refreshes existing files --
+    # without this they stay absent from every ranking forever. Download
+    # full history for bare symbols in data/universes/nifty*.csv only
+    # (merged CA_/IN_ lists and US/CA lists are not NSE-daily symbols).
+    try:
+        _need: set[str] = set()
+        for _f in (ROOT / "data" / "universes").glob("nifty*.csv"):
+            _need |= set(pd.read_csv(_f, dtype=str, keep_default_na=False)["Symbol"]
+                         .str.strip().str.upper())
+        _missing = sorted(s for s in _need if s and not (STOCKS_DIR / f"{s}.csv").exists())
+        for _sym in _missing:
+            _ok = False
+            for _attempt in range(3):
+                try:
+                    import yfinance as _yf
+                    _df = _yf.download(f"{_sym}.NS", start="2008-01-01", progress=False,
+                                       auto_adjust=False, threads=False)
+                    if _df is not None and not _df.empty:
+                        if isinstance(_df.columns, pd.MultiIndex):
+                            _df.columns = _df.columns.get_level_values(0)
+                        _cols = [c for c in ["Adj Close", "Close", "High", "Low", "Open", "Volume"]
+                                 if c in _df.columns]
+                        _df[_cols].to_csv(STOCKS_DIR / f"{_sym}.csv")
+                        _ok = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(3)
+            print(f"  missing-symbol download {_sym}: {'ok' if _ok else 'FAILED (kept absent)'}")
+            time.sleep(0.3)
+    except Exception as e:
+        print(f"  WARNING: missing-symbol self-heal failed: {e}")
     symbols = sorted(f.stem for f in STOCKS_DIR.glob("*.csv"))
     print(f"Topping up {len(symbols)} symbols in {STOCKS_DIR} (period={TOPUP_PERIOD})...")
     failed = []
