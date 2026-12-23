@@ -162,10 +162,13 @@ def refresh_data_from_archive(target_dir: Path, archive_url: str | None = None,
     """Force-refresh target_dir from its GitHub Release zip asset -- the
     manual counterpart to _ensure_data_from_archive's bootstrap-once-only
     behaviour. Downloads the zip, extracts to a temp dir, validates it
-    contains CSVs, THEN replaces target_dir's *.csv/*.parquet (failed
-    downloads leave local data untouched). Raises on network/zip errors so
-    UI callers can surface them. Parquet caches are deleted along with the
-    CSVs so loaders rebuild them from the fresh files."""
+    contains CSVs, THEN overlays it onto target_dir (failed downloads
+    leave local data untouched). Files present locally but absent from
+    the zip (e.g. newly backfilled universe symbols the zip predates)
+    are PRESERVED -- replacing the whole dir used to silently delete
+    them. Raises on network/zip errors so UI callers can surface them.
+    Consolidated parquet caches are deleted so loaders rebuild them
+    from the refreshed files."""
     import os
     import shutil
     import tempfile
@@ -188,7 +191,7 @@ def refresh_data_from_archive(target_dir: Path, archive_url: str | None = None,
         _files = [p for p in _tmpdir.rglob("*") if p.is_file()]
         if not any(p.suffix == ".csv" for p in _files):
             raise RuntimeError(f"Archive at {url} contained no CSV price files -- local data untouched.")
-        for _old in list(target_dir.glob("*.csv")) + list(target_dir.glob("*.parquet")):
+        for _old in target_dir.glob("*.parquet"):
             _old.unlink(missing_ok=True)
         for _src in _files:
             _dest = target_dir / _src.relative_to(_tmpdir)
