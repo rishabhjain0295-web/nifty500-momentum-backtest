@@ -48,7 +48,6 @@ from backtest_engine import (
     compute_trailing_volatility,
     load_wide_daily_field,
     drop_incomplete_periods,
-    ebitda_qoq_growth,
     ensure_mutual_fund_data,
     ensure_stock_data,
     currency_for_universe,
@@ -2905,39 +2904,6 @@ with tab_portfolio:
                 _vol = compute_trailing_volatility(
                     _rank_prices, as_of_date, lookback_months, skip_months)
                 table["Volatility"] = table["Symbol"].map(_vol) if _vol is not None else None
-                # Fundamentals columns (display even when the screens are off;
-                # missing values show as "n/a" -- banks often report no
-                # EBITDA row, and names without balance-sheet data are exempt).
-                _eb_disp = ebitda_wide
-                if _eb_disp is None and not is_us_universe(universe_label):
-                    _ew_full = cached_load_ebitda_wide()
-                    if not _ew_full.empty:
-                        if is_merged_universe(universe_label):
-                            _eb_disp = _ew_full
-                        elif is_ca_universe(universe_label):
-                            _eb_disp = _ew_full[[c for c in _ew_full.columns if c.startswith("CA_")]].rename(
-                                columns=lambda c: c[3:])
-                        else:
-                            _eb_disp = _ew_full[[c for c in _ew_full.columns if c.startswith("IN_")]].rename(
-                                columns=lambda c: c[3:])
-                _eb_growth = (ebitda_qoq_growth(_eb_disp, as_of_date, _rank_prices.columns)
-                              if _eb_disp is not None and not _eb_disp.empty else None)
-                table["EBITDA QoQ %"] = (table["Symbol"].map(_eb_growth)
-                                         if _eb_growth is not None else None)
-                _debt_disp = debt_ratio_series
-                if _debt_disp is None and not is_us_universe(universe_label):
-                    if is_merged_universe(universe_label):
-                        _ca_d = cached_load_ca_debt_ratios(debt_metric)
-                        _ca_d.index = [f"CA_{s}" for s in _ca_d.index]
-                        _in_d = cached_load_in_debt_ratios(debt_metric)
-                        _in_d.index = [f"IN_{s}" for s in _in_d.index]
-                        _debt_disp = pd.concat([_ca_d, _in_d])
-                    elif is_ca_universe(universe_label):
-                        _debt_disp = cached_load_ca_debt_ratios(debt_metric)
-                    else:
-                        _debt_disp = cached_load_in_debt_ratios(debt_metric)
-                table["Debt/Equity %"] = (table["Symbol"].map(_debt_disp)
-                                          if _debt_disp is not None and len(_debt_disp) else None)
 
                 def _zone(r: int) -> str:
                     if r <= top_n:
@@ -2963,10 +2929,6 @@ with tab_portfolio:
                 )
                 if _fell_back:
                     st.caption("Latest period was sparse -- fell back to the most recent complete one with data.")
-                st.caption("EBITDA QoQ % is the latest reported quarter vs prior (45-day filing lag); "
-                           "Debt/Equity % is the latest-annual snapshot. “n/a” = not reported "
-                           "(e.g. most banks have no EBITDA row) — those names are exempt from "
-                           "the corresponding screen.")
                 if custom_as_of_date is not None:
                     st.info("Historical ranking: prices/scores as of the date above, but company "
                             "name and industry are from the current constituent list.")
@@ -2981,19 +2943,14 @@ with tab_portfolio:
                 _score_fmt = "{:.2f}" if use_risk_adjusted else "{:.2%}"
                 st.dataframe(
                     table[["Rank", "Symbol", "Company Name", "Industry", score_col,
-                           "Volatility", "EBITDA QoQ %", "Debt/Equity %", _price_col, "Zone"]]
+                           "Volatility", _price_col, "Zone"]]
                     .style.apply(_highlight_zone, axis=1)
-                    .format({score_col: _score_fmt, "Volatility": "{:.2%}", _price_col: "{:.2f}",
-                             "EBITDA QoQ %": "{:.1f}%", "Debt/Equity %": "{:.0f}%"},
-                            na_rep="n/a"),
+                    .format({score_col: _score_fmt, "Volatility": "{:.2%}", _price_col: "{:.2f}"}),
                     hide_index=True, height=560, width="stretch",
                 )
-                _dl_table = table.copy()
-                _dl_table[["EBITDA QoQ %", "Debt/Equity %"]] = (
-                    _dl_table[["EBITDA QoQ %", "Debt/Equity %"]].fillna("n/a"))
                 st.download_button(
                     "Download full ranking as CSV",
-                    _dl_table.to_csv(index=False).encode("utf-8"),
+                    table.to_csv(index=False).encode("utf-8"),
                     file_name=f"{UNIVERSES.get(universe_label, 'all')}_ranking_{as_of_date.date()}.csv",
                     mime="text/csv",
                 )
