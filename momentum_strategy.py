@@ -18,13 +18,10 @@ import pandas as pd
 from backtest_engine import (
     benchmark_file_for_universe,
     drop_incomplete_periods,
-    is_ca_universe,
-    is_merged_universe,
     is_non_india_universe,
     is_us_universe,
     load_benchmark,
     load_ca_debt_ratios,
-    load_ebitda_wide,
     load_gold_series,
     load_membership_matrix,
     load_prices,
@@ -40,7 +37,6 @@ SAVEABLE_PARAM_KEYS = [
     "use_exit_band", "exit_band_pct", "use_regime_filter", "gold_entry_lookback",
     "gold_exit_lookback", "max_volatility_pct", "use_risk_adjusted", "max_trailing_return_pct",
     "max_drawdown_from_52w_high_pct", "max_debt_ratio_pct", "debt_metric",
-    "min_ebitda_qoq_growth_pct",
 ]
 
 
@@ -86,28 +82,6 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         load_ca_debt_ratios(parameters.get("debt_metric") or "Debt / Equity")
         if max_debt_ratio_pct is not None else None
     )
-    if is_merged_universe(universe):
-        debt_ratio_series = (
-            debt_ratio_series.rename(index=lambda s: f"CA_{s}")
-            if debt_ratio_series is not None else None
-        )
-
-    # EBITDA QoQ growth screen (IN/CA data only; configs saved before this
-    # filter existed have no key -> no filter, preserving reproducibility).
-    min_ebitda_qoq_growth_pct = (
-        parameters.get("min_ebitda_qoq_growth_pct") if not is_us_universe(universe) else None)
-    ebitda_wide = None
-    if min_ebitda_qoq_growth_pct is not None:
-        _ew = load_ebitda_wide()
-        if not _ew.empty:
-            if is_merged_universe(universe):
-                ebitda_wide = _ew
-            elif is_ca_universe(universe):
-                ebitda_wide = _ew[[c for c in _ew.columns if c.startswith("CA_")]].rename(
-                    columns=lambda c: c[3:])
-            else:
-                ebitda_wide = _ew[[c for c in _ew.columns if c.startswith("IN_")]].rename(
-                    columns=lambda c: c[3:])
 
     _, holdings_history = run_backtest(
         monthly_prices, membership,
@@ -124,8 +98,6 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         max_drawdown_from_52w_high_pct=max_dd_52w,
         debt_ratio_series=debt_ratio_series,
         max_debt_ratio_pct=max_debt_ratio_pct,
-        ebitda_wide=ebitda_wide,
-        min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
     )
     # Drop the in-progress period's rebalance, if present: its date is the
     # resample calendar period-end label (e.g. Dec-31) which lies in the

@@ -77,7 +77,6 @@ from streamlit_cache import (
     _save_universe_choice,
     cached_load_benchmark,
     cached_load_ca_debt_ratios,
-    cached_load_ebitda_wide,
     cached_load_daily_prices,
     cached_load_gold,
     cached_load_membership,
@@ -1821,55 +1820,6 @@ with st.sidebar:
                 f"{debt_metric} < {max_debt_ratio_pct:g}%; CDRs/no-data names are exempt."
             )
 
-    # EBITDA QoQ growth screen (India + Canada data via Yahoo quarterly
-    # statements -- scripts/download_ebitda_fundamentals.py). Latest
-    # reported quarter vs prior quarter, 45-day filing lag in the engine.
-    # Names without two reported quarters (banks often report no EBITDA,
-    # and all history before the fetched window) are exempt. US universes
-    # have no EBITDA dataset here, so the filter is not offered there.
-    use_ebitda_filter = False
-    min_ebitda_qoq_growth_pct = None
-    ebitda_wide = None
-    if not is_us_universe(universe_label):
-        sync_universe_filter_widget("app_ebitda_filter", "ebitda_filter", universe_label, False)
-        use_ebitda_filter = st.checkbox(
-            "EBITDA QoQ growth filter", value=False, key="app_ebitda_filter",
-            on_change=_save_universe_filter_choice, args=("app_ebitda_filter", "ebitda_filter", universe_label),
-            help="Excludes names whose latest reported quarter's Normalized EBITDA did not grow "
-                 "at least the threshold below vs the prior reported quarter (quarters ended "
-                 ">=45 days before each rebalance; per-symbol fiscal calendars). Data: Yahoo "
-                 "quarterly statements for NSE (.NS) + TSX (.TO) names, last ~5 quarters only -- "
-                 "earlier history and names without an EBITDA row (most banks) are exempt "
-                 "(fail-open). Raw QoQ (not YoY) -- seasonal quarters will churn in and out."
-        )
-        if use_ebitda_filter:
-            sync_universe_filter_widget("app_ebitda_pct", "ebitda_pct", universe_label, 0.0)
-            min_ebitda_qoq_growth_pct = st.slider(
-                "Min EBITDA QoQ growth (%)", min_value=-50.0, max_value=100.0, value=0.0, step=5.0,
-                key="app_ebitda_pct", on_change=_save_universe_filter_choice,
-                args=("app_ebitda_pct", "ebitda_pct", universe_label),
-                help="0% = latest quarter's EBITDA must be above the prior quarter's. "
-                     "Negative values only exclude sharp contractions."
-            )
-            _ew = cached_load_ebitda_wide()
-            if not _ew.empty:
-                if is_merged_universe(universe_label):
-                    ebitda_wide = _ew
-                elif is_ca_universe(universe_label):
-                    ebitda_wide = _ew[[c for c in _ew.columns if c.startswith("CA_")]].rename(
-                        columns=lambda c: c[3:])
-                else:
-                    ebitda_wide = _ew[[c for c in _ew.columns if c.startswith("IN_")]].rename(
-                        columns=lambda c: c[3:])
-                st.caption(
-                    f"EBITDA history on file: quarters {ebitda_wide.index.min().date()} to "
-                    f"{ebitda_wide.index.max().date()} ({ebitda_wide.shape[1]} symbols with data; "
-                    "names without two reported quarters are exempt)."
-                )
-            else:
-                st.caption("No EBITDA data file yet (data/fundamentals/ebitda_quarterly.csv) — "
-                           "filter exempts everything until the weekly fetch runs it.")
-
     st.header("Universe & data")
     sync_universe_filter_widget("app_price_col", "price_col", universe_label, "Adj Close")
     price_col = st.selectbox(
@@ -2120,7 +2070,6 @@ with st.sidebar:
                     use_risk_adjusted=use_risk_adjusted, max_trailing_return_pct=max_trailing_return_pct,
                     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
                     max_debt_ratio_pct=max_debt_ratio_pct, debt_metric=debt_metric,
-                    min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
                 )
                 try:
                     _, owner_key = db_public.save_strategy(name, params)
@@ -2223,8 +2172,6 @@ strat_rets, holdings_history, rankings_history = run_backtest(
     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
     debt_ratio_series=debt_ratio_series,
     max_debt_ratio_pct=max_debt_ratio_pct,
-    ebitda_wide=ebitda_wide,
-    min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
     return_rankings=True,
 )
 
@@ -2847,7 +2794,6 @@ with tab_portfolio:
                     daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
                     max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
                     debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
-                    ebitda_wide=ebitda_wide, min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
                 )
             if custom_as_of_date is None and (ranked is None or ranked.empty) and len(_rank_prices.index) > 1:
                 # Sparse latest period (symbols refresh independently) -- retry
@@ -2861,7 +2807,6 @@ with tab_portfolio:
                         daily_prices_for_52w_high=daily_close if use_52w_high_filter else None,
                         max_drawdown_from_52w_high_pct=max_drawdown_from_52w_high_pct,
                         debt_ratio_series=debt_ratio_series, max_debt_ratio_pct=max_debt_ratio_pct,
-                    ebitda_wide=ebitda_wide, min_ebitda_qoq_growth_pct=min_ebitda_qoq_growth_pct,
                     )
                     if _cand is not None and not _cand.empty:
                         as_of_date, ranked, _fell_back = _fb, _cand, True
