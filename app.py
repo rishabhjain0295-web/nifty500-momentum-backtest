@@ -73,7 +73,7 @@ from streamlit_cache import (
     _save_freq_choice,
     _save_min_price_choice,
     _save_portfolio_size_choice,
-    _save_shared_choice,
+    _save_universe_filter_choice,
     _save_start_capital_choice,
     _save_universe_choice,
     cached_load_benchmark,
@@ -91,7 +91,7 @@ from streamlit_cache import (
     sync_freq_widget,
     sync_min_price_widget,
     sync_portfolio_size_widget,
-    sync_shared_widget,
+    sync_universe_filter_widget,
     sync_start_capital_widget,
     sync_universe_widget,
 )
@@ -1488,7 +1488,10 @@ with st.sidebar:
         )
 
     st.header("Strategy parameters")
-    n_stocks = st.slider("Number of stocks held", min_value=5, max_value=100, value=10, step=5)
+    sync_universe_filter_widget("app_n_stocks", "n_stocks", universe_label, 10)
+    n_stocks = st.slider("Number of stocks held", min_value=5, max_value=100, value=10, step=5,
+                         key="app_n_stocks", on_change=_save_universe_filter_choice,
+                         args=("app_n_stocks", "n_stocks", universe_label))
 
     sync_freq_widget("app_rebal_freq", ["Monthly", "Weekly"], universe_label)
     rebal_freq_label = st.radio(
@@ -1504,41 +1507,56 @@ with st.sidebar:
     price_freq = "W-FRI" if is_weekly else "ME"
 
     if is_weekly:
-        hold_months = st.slider("Rebalancing period (weeks)", min_value=1, max_value=6, value=1, step=1)
-        sync_shared_widget("app_lookback_weeks", "flt_shared_lookback_weeks", 48)
+        sync_universe_filter_widget("app_hold_weeks", "hold_weeks", universe_label, 1)
+        hold_months = st.slider("Rebalancing period (weeks)", min_value=1, max_value=6, value=1, step=1,
+                                key="app_hold_weeks", on_change=_save_universe_filter_choice,
+                                args=("app_hold_weeks", "hold_weeks", universe_label))
+        sync_universe_filter_widget("app_lookback_weeks", "lookback_weeks", universe_label, 48)
         lookback_months = st.slider(
             "Trailing return lookback (weeks)", min_value=4, max_value=104, value=48, step=1,
-            key="app_lookback_weeks", on_change=_save_shared_choice,
-            args=("app_lookback_weeks", "flt_shared_lookback_weeks"),
+            key="app_lookback_weeks", on_change=_save_universe_filter_choice,
+            args=("app_lookback_weeks", "lookback_weeks", universe_label),
             help="48 weeks is roughly an 11-month lookback expressed in weeks (the monthly mode's default lookback is 10 months)."
         )
-        sync_shared_widget("app_skip_weeks", "flt_shared_skip_weeks", 4)
+        sync_universe_filter_widget("app_skip_weeks", "skip_weeks", universe_label, 4)
         skip_months = st.slider(
             "Skip period (weeks)", min_value=0, max_value=12, value=4, step=1,
-            key="app_skip_weeks", on_change=_save_shared_choice,
-            args=("app_skip_weeks", "flt_shared_skip_weeks"),
+            key="app_skip_weeks", on_change=_save_universe_filter_choice,
+            args=("app_skip_weeks", "skip_weeks", universe_label),
             help="Excludes the most recent N weeks from the lookback, to avoid short-term reversal effects."
         )
     else:
-        hold_months = st.slider("Rebalancing period (months)", min_value=1, max_value=12, value=1, step=1)
-        sync_shared_widget("app_lookback_months", "flt_shared_lookback_months", 10)
+        sync_universe_filter_widget("app_hold_months", "hold_months", universe_label, 1)
+        hold_months = st.slider("Rebalancing period (months)", min_value=1, max_value=12, value=1, step=1,
+                                key="app_hold_months", on_change=_save_universe_filter_choice,
+                                args=("app_hold_months", "hold_months", universe_label))
+        sync_universe_filter_widget("app_lookback_months", "lookback_months", universe_label, 10)
         lookback_months = st.slider(
             "Trailing return lookback (months)", min_value=1, max_value=24, value=10, step=1,
-            key="app_lookback_months", on_change=_save_shared_choice,
-            args=("app_lookback_months", "flt_shared_lookback_months"),
+            key="app_lookback_months", on_change=_save_universe_filter_choice,
+            args=("app_lookback_months", "lookback_months", universe_label),
         )
-        sync_shared_widget("app_skip_months", "flt_shared_skip_months", 1)
+        sync_universe_filter_widget("app_skip_months", "skip_months", universe_label, 1)
         skip_months = st.slider(
             "Skip period (months)", min_value=0, max_value=3, value=1, step=1,
-            key="app_skip_months", on_change=_save_shared_choice,
-            args=("app_skip_months", "flt_shared_skip_months"),
+            key="app_skip_months", on_change=_save_universe_filter_choice,
+            args=("app_skip_months", "skip_months", universe_label),
             help="Excludes the most recent N months from the lookback, to avoid short-term reversal effects."
         )
 
+    sync_universe_filter_widget("app_weighting", "weighting", universe_label,
+                                f"Equal weight every {period_word}")
+    # Stored label may name the OTHER frequency's first option (e.g. saved
+    # monthly "Equal weight every month" while now weekly) -- reset to the
+    # current default rather than letting Streamlit reject the value.
+    if st.session_state.get("app_weighting") not in (
+            f"Equal weight every {period_word}", "Equal weight at rebalance, drift between"):
+        st.session_state["app_weighting"] = f"Equal weight every {period_word}"
     weighting_label = st.radio(
         "Rebalancing weight method",
         [f"Equal weight every {period_word}", "Equal weight at rebalance, drift between"],
-        index=0,
+        index=0, key="app_weighting", on_change=_save_universe_filter_choice,
+        args=("app_weighting", "weighting", universe_label),
         help=f"Equal weight every {period_word}: weights reset to exactly 1/N every {period_word}, "
              "even between rebalances -- a winner's gain never lets it grow as a share of the "
              f"portfolio for next {period_word}. Equal weight at rebalance, drift between: weights "
@@ -1659,38 +1677,38 @@ with st.sidebar:
         )
 
     st.header("Volatility & risk-adjusted ranking")
-    sync_shared_widget("app_ranking_method", "flt_shared_ranking_method", "Absolute trailing return (default)")
+    sync_universe_filter_widget("app_ranking_method", "ranking_method", universe_label, "Absolute trailing return (default)")
     ranking_method_label = st.radio(
         "Ranking method", ["Absolute trailing return (default)", "Risk-adjusted (return / volatility)"],
-        index=0, key="app_ranking_method", on_change=_save_shared_choice,
-        args=("app_ranking_method", "flt_shared_ranking_method"),
+        index=0, key="app_ranking_method", on_change=_save_universe_filter_choice,
+        args=("app_ranking_method", "ranking_method", universe_label),
         help="Risk-adjusted divides each stock's trailing return by its own trailing ANNUALIZED "
              "volatility (std dev of the same lookback window's monthly returns x sqrt(12)) -- a "
              "Sharpe-like score, favoring smoother trends over merely bigger ones. Stocks with "
              "zero/undefined volatility are excluded, since the ratio wouldn't be meaningful."
     )
     use_risk_adjusted = ranking_method_label.startswith("Risk-adjusted")
-    sync_shared_widget("app_vol_filter", "flt_shared_vol_filter", False)
+    sync_universe_filter_widget("app_vol_filter", "vol_filter", universe_label, False)
     use_volatility_filter = st.checkbox(
         "Volatility filter", value=False, key="app_vol_filter",
-        on_change=_save_shared_choice, args=("app_vol_filter", "flt_shared_vol_filter"),
+        on_change=_save_universe_filter_choice, args=("app_vol_filter", "vol_filter", universe_label),
         help="Excludes any stock whose trailing annualized volatility (same definition as above) "
              "exceeds the threshold below, before ranking -- independent of the ranking method "
              "chosen above."
     )
     max_volatility_pct = None
     if use_volatility_filter:
-        sync_shared_widget("app_vol_pct", "flt_shared_vol_pct", 60.0)
+        sync_universe_filter_widget("app_vol_pct", "vol_pct", universe_label, 60.0)
         max_volatility_pct = st.slider(
             "Max annualized volatility (%)", min_value=10.0, max_value=200.0, value=60.0, step=5.0,
-            key="app_vol_pct", on_change=_save_shared_choice,
-            args=("app_vol_pct", "flt_shared_vol_pct"),
+            key="app_vol_pct", on_change=_save_universe_filter_choice,
+            args=("app_vol_pct", "vol_pct", universe_label),
         )
 
-    sync_shared_widget("app_sanity_filter", "flt_shared_sanity_filter", True)
+    sync_universe_filter_widget("app_sanity_filter", "sanity_filter", universe_label, True)
     use_return_sanity_filter = st.checkbox(
         "Data sanity filter: exclude implausible trailing returns", value=True, key="app_sanity_filter",
-        on_change=_save_shared_choice, args=("app_sanity_filter", "flt_shared_sanity_filter"),
+        on_change=_save_universe_filter_choice, args=("app_sanity_filter", "sanity_filter", universe_label),
         help="Excludes a stock from ranking if its RAW trailing return (before any "
              "risk-adjustment) exceeds the threshold below. Added after finding 110 of "
              "~1,089 symbols have an implausible (>3x single-day) price jump somewhere in "
@@ -1703,20 +1721,20 @@ with st.sidebar:
     )
     max_trailing_return_pct = None
     if use_return_sanity_filter:
-        sync_shared_widget("app_sanity_pct", "flt_shared_sanity_pct", 500.0)
+        sync_universe_filter_widget("app_sanity_pct", "sanity_pct", universe_label, 500.0)
         max_trailing_return_pct = st.slider(
             "Max trailing return (%)", min_value=100.0, max_value=2000.0, value=500.0, step=50.0,
-            key="app_sanity_pct", on_change=_save_shared_choice,
-            args=("app_sanity_pct", "flt_shared_sanity_pct"),
+            key="app_sanity_pct", on_change=_save_universe_filter_choice,
+            args=("app_sanity_pct", "sanity_pct", universe_label),
             help="500% = 6x over the lookback window. Real momentum winners can legitimately "
                  "run a few hundred percent; the flagged artifacts are typically 1,000%+, "
                  "often 10x-100x+."
         )
 
-    sync_shared_widget("app_52w_filter", "flt_shared_52w_filter", False)
+    sync_universe_filter_widget("app_52w_filter", "52w_filter", universe_label, False)
     use_52w_high_filter = st.checkbox(
         "52-week high filter", value=False, key="app_52w_filter",
-        on_change=_save_shared_choice, args=("app_52w_filter", "flt_shared_52w_filter"),
+        on_change=_save_universe_filter_choice, args=("app_52w_filter", "52w_filter", universe_label),
         help="Excludes a stock trading more than X% below its own trailing 52-week high, e.g. "
              "10% requires the current price to be at least 90% of that high. A trend-"
              "confirmation filter: a stock can show a strong trailing return while having "
@@ -1726,11 +1744,11 @@ with st.sidebar:
     )
     max_drawdown_from_52w_high_pct = None
     if use_52w_high_filter:
-        sync_shared_widget("app_52w_pct", "flt_shared_52w_pct", 10.0)
+        sync_universe_filter_widget("app_52w_pct", "52w_pct", universe_label, 10.0)
         max_drawdown_from_52w_high_pct = st.slider(
             "Max drawdown from 52-week high (%)", min_value=0.0, max_value=50.0, value=10.0, step=1.0,
-            key="app_52w_pct", on_change=_save_shared_choice,
-            args=("app_52w_pct", "flt_shared_52w_pct"),
+            key="app_52w_pct", on_change=_save_universe_filter_choice,
+            args=("app_52w_pct", "52w_pct", universe_label),
             help="52-week high of 100 with a 10% max drawdown requires the stock to be trading "
                  "at 90 or above. 0% is the strict case: the stock must be AT OR ABOVE its prior "
                  "52-week high today -- a genuine new high, not just close to one.",
@@ -1745,10 +1763,10 @@ with st.sidebar:
     debt_metric = "Debt / Equity"
     debt_ratio_series = None
     if not is_us_universe(universe_label):
-        sync_shared_widget("app_debt_filter", "flt_shared_debt_filter", False)
+        sync_universe_filter_widget("app_debt_filter", "debt_filter", universe_label, False)
         use_debt_filter = st.checkbox(
             "Debt-ratio filter", value=False, key="app_debt_filter",
-            on_change=_save_shared_choice, args=("app_debt_filter", "flt_shared_debt_filter"),
+            on_change=_save_universe_filter_choice, args=("app_debt_filter", "debt_filter", universe_label),
             help="Excludes names whose latest-annual debt ratio is at/above the "
                  "threshold below, before ranking (Debt / Equity by default). Names "
                  "without balance-sheet data are exempt (fail-open). Current snapshot "
@@ -1757,18 +1775,18 @@ with st.sidebar:
                  "Weekly modes -- turn on to apply."
         )
         if use_debt_filter:
-            sync_shared_widget("app_debt_metric", "flt_shared_debt_metric", "Debt / Equity")
+            sync_universe_filter_widget("app_debt_metric", "debt_metric", universe_label, "Debt / Equity")
             debt_metric = st.selectbox(
                 "Debt metric", ["Debt / Assets", "Debt / Equity", "Liabilities / Assets"], index=1,
-                key="app_debt_metric", on_change=_save_shared_choice,
-                args=("app_debt_metric", "flt_shared_debt_metric"),
+                key="app_debt_metric", on_change=_save_universe_filter_choice,
+                args=("app_debt_metric", "debt_metric", universe_label),
                 help="Debt / Equity = total debt / stockholders' equity (default). Definitions "
                      "differ wildly for banks/utilities -- pick deliberately."
             )
-            sync_shared_widget("app_debt_pct", "flt_shared_debt_pct", 20.0)
+            sync_universe_filter_widget("app_debt_pct", "debt_pct", universe_label, 20.0)
             max_debt_ratio_pct = st.number_input(
                 "Max debt ratio (%)", min_value=0.0, value=20.0, step=1.0, key="app_debt_pct",
-                on_change=_save_shared_choice, args=("app_debt_pct", "flt_shared_debt_pct"),
+                on_change=_save_universe_filter_choice, args=("app_debt_pct", "debt_pct", universe_label),
                 help="Only names at or below this % pass (e.g. 20 = debt/assets <= 20%)."
             )
             if is_merged_universe(universe_label):
@@ -1799,10 +1817,10 @@ with st.sidebar:
     min_ebitda_qoq_growth_pct = None
     ebitda_wide = None
     if not is_us_universe(universe_label):
-        sync_shared_widget("app_ebitda_filter", "flt_shared_ebitda_filter", False)
+        sync_universe_filter_widget("app_ebitda_filter", "ebitda_filter", universe_label, False)
         use_ebitda_filter = st.checkbox(
             "EBITDA QoQ growth filter", value=False, key="app_ebitda_filter",
-            on_change=_save_shared_choice, args=("app_ebitda_filter", "flt_shared_ebitda_filter"),
+            on_change=_save_universe_filter_choice, args=("app_ebitda_filter", "ebitda_filter", universe_label),
             help="Excludes names whose latest reported quarter's Normalized EBITDA did not grow "
                  "at least the threshold below vs the prior reported quarter (quarters ended "
                  ">=45 days before each rebalance; per-symbol fiscal calendars). Data: Yahoo "
@@ -1811,11 +1829,11 @@ with st.sidebar:
                  "(fail-open). Raw QoQ (not YoY) -- seasonal quarters will churn in and out."
         )
         if use_ebitda_filter:
-            sync_shared_widget("app_ebitda_pct", "flt_shared_ebitda_pct", 0.0)
+            sync_universe_filter_widget("app_ebitda_pct", "ebitda_pct", universe_label, 0.0)
             min_ebitda_qoq_growth_pct = st.slider(
                 "Min EBITDA QoQ growth (%)", min_value=-50.0, max_value=100.0, value=0.0, step=5.0,
-                key="app_ebitda_pct", on_change=_save_shared_choice,
-                args=("app_ebitda_pct", "flt_shared_ebitda_pct"),
+                key="app_ebitda_pct", on_change=_save_universe_filter_choice,
+                args=("app_ebitda_pct", "ebitda_pct", universe_label),
                 help="0% = latest quarter's EBITDA must be above the prior quarter's. "
                      "Negative values only exclude sharp contractions."
             )
@@ -1839,10 +1857,10 @@ with st.sidebar:
                            "filter exempts everything until the weekly fetch runs it.")
 
     st.header("Universe & data")
-    sync_shared_widget("app_price_col", "flt_shared_price_col", "Adj Close")
+    sync_universe_filter_widget("app_price_col", "price_col", universe_label, "Adj Close")
     price_col = st.selectbox(
         "Price field", ["Adj Close", "Close"], index=0, key="app_price_col",
-        on_change=_save_shared_choice, args=("app_price_col", "flt_shared_price_col"))
+        on_change=_save_universe_filter_choice, args=("app_price_col", "price_col", universe_label))
     sync_min_price_widget("app_min_price", universe_label, default_min_price_for_universe(universe_label))
     min_price = st.number_input(
         f"Minimum price filter ({currency_for_universe(universe_label)})", min_value=0.0,

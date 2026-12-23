@@ -341,3 +341,16 @@ def _save_shared_choice(page_key: str, shared_key: str) -> None:
     """on_change callback: persist this page's widget value as the shared
     filter selection, so the other page picks it up on its next sync."""
     st.session_state[shared_key] = st.session_state[page_key]
+
+
+def sync_universe_filter_widget(page_key: str, name: str, universe_label: str, default):
+    """Per-universe variant of sync_shared_widget: the shared slot is
+    namespaced by universe (flt_<name>@<universe>), so each universe
+    remembers its own filter settings and switching away/back restores
+    them instead of leaking one shared set across markets."""
+    return sync_shared_widget(page_key, f"flt_{name}@{universe_label}", default)
+
+
+def _save_universe_filter_choice(page_key: str, name: str, universe_label: str) -> None:
+    """on_change partner for sync_universe_filter_widget."""
+    _save_shared_choice(page_key, f"flt_{name}@{universe_label}")
