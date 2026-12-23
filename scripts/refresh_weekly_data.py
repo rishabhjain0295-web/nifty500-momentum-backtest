@@ -482,12 +482,6 @@ def refresh_universe_lists():
         download_ca_fundamentals.main()
     except Exception as e:
         print(f"  WARNING: CA fundamentals download failed, keeping previous file: {e}")
-    print("Refreshing India debt-ratio fundamentals (best-effort)...")
-    try:
-        import download_in_debt_fundamentals
-        download_in_debt_fundamentals.main()
-    except Exception as e:
-        print(f"  WARNING: IN fundamentals download failed, keeping previous file: {e}")
     print("Refreshing quarterly EBITDA fundamentals (IN+CA, best-effort)...")
     try:
         import download_ebitda_fundamentals

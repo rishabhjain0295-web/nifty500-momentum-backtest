@@ -25,7 +25,6 @@ from backtest_engine import (
     load_benchmark,
     load_ca_debt_ratios,
     load_ebitda_wide,
-    load_in_debt_ratios,
     load_gold_series,
     load_membership_matrix,
     load_prices,
@@ -79,23 +78,19 @@ def compute_holdings_history(parameters: dict) -> list[tuple[pd.Timestamp, list[
         load_wide_daily_field(parameters["price_col"], stocks_dir) if max_dd_52w is not None else None
     )
 
-    # Balance-sheet debt screen (only if the saved config has it on;
+    # Canada 500 balance-sheet screen (only if the saved config has it on;
     # configs saved before this filter existed have no keys -> no filter,
-    # preserving their reproducibility). All non-US universes: CA file for
-    # Canada, IN file for India, combined prefixed series for merged.
-    max_debt_ratio_pct = (
-        parameters.get("max_debt_ratio_pct") if not is_us_universe(universe) else None)
-    debt_ratio_series = None
-    if max_debt_ratio_pct is not None:
-        _metric = parameters.get("debt_metric") or "Debt / Equity"
-        if is_merged_universe(universe):
-            _ca_r = load_ca_debt_ratios(_metric).rename(index=lambda s: f"CA_{s}")
-            _in_r = load_in_debt_ratios(_metric).rename(index=lambda s: f"IN_{s}")
-            debt_ratio_series = pd.concat([_ca_r, _in_r])
-        elif is_ca_universe(universe):
-            debt_ratio_series = load_ca_debt_ratios(_metric)
-        else:
-            debt_ratio_series = load_in_debt_ratios(_metric)
+    # preserving their reproducibility).
+    max_debt_ratio_pct = parameters.get("max_debt_ratio_pct") if universe == "Canada 500" else None
+    debt_ratio_series = (
+        load_ca_debt_ratios(parameters.get("debt_metric") or "Debt / Equity")
+        if max_debt_ratio_pct is not None else None
+    )
+    if is_merged_universe(universe):
+        debt_ratio_series = (
+            debt_ratio_series.rename(index=lambda s: f"CA_{s}")
+            if debt_ratio_series is not None else None
+        )
 
     # EBITDA QoQ growth screen (IN/CA data only; configs saved before this
     # filter existed have no key -> no filter, preserving reproducibility).
