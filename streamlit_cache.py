@@ -4,6 +4,9 @@ navigating between pages doesn't reload the same price data twice. Kept
 separate from backtest_engine.py so that module stays Streamlit-agnostic
 (usable from the plain CLI script without pulling in a Streamlit runtime).
 """
+import datetime as _dt
+import json as _json
+
 import pandas as pd
 import streamlit as st
 
@@ -38,6 +41,55 @@ from backtest_engine import (
     load_universe_symbols,
 )
 from ema_rs_rotation_engine import load_data as load_ema_rs_data
+
+# --- Durable sidebar-settings persistence ------------------------------------
+# Filter/widget values normally live only in session_state (reset on page
+# reload). Persist them to a host-local JSON file (same model as the broker
+# credential caches: .streamlit/, gitignored, written on every change) so
+# settings survive reloads/new sessions on this deployment. Keys are the
+# per-universe slot names ("flt_<name>@<universe>") plus map slots below.
+_SETTINGS_PATH = Path(__file__).resolve().parent / ".streamlit" / "filter_settings.json"
+
+
+def _load_persisted_settings() -> dict:
+    try:
+        if _SETTINGS_PATH.exists():
+            return _json.loads(_SETTINGS_PATH.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def _persist_setting(slot: str, value) -> None:
+    try:
+        data = _load_persisted_settings()
+        if isinstance(value, (_dt.date, _dt.datetime)):
+            value = value.isoformat()
+        elif hasattr(value, "item"):  # numpy scalars
+            value = value.item()
+        data[slot] = value
+        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _SETTINGS_PATH.write_text(_json.dumps(data))
+    except Exception:
+        pass
+
+
+def _persisted_value(slot: str, default):
+    data = _load_persisted_settings()
+    if slot not in data:
+        return default
+    v = data[slot]
+    if isinstance(v, str) and isinstance(default, pd.Timestamp):
+        try:
+            return pd.Timestamp(v)
+        except Exception:
+            return default
+    if isinstance(v, str) and isinstance(default, _dt.date) and not isinstance(default, _dt.datetime):
+        try:
+            return _dt.date.fromisoformat(v[:10])
+        except Exception:
+            return default
+    return v
 
 
 @st.cache_data(show_spinner="Loading stock price history...")
@@ -177,7 +229,9 @@ def sync_universe_widget(page_key: str, options) -> str:
     """Set this page's Universe widget state from the shared selection
     (resetting to Nifty 500 if this page's options don't contain it).
     Must be called BEFORE the selectbox is instantiated in this run."""
-    shared = st.session_state.get("universe_select", "Nifty 500")
+    shared = st.session_state.get("universe_select")
+    if shared is None:
+        shared = _persisted_value("__universe__", "Nifty 500")
     if shared not in options:
         shared = "Nifty 500"
     st.session_state["universe_select"] = shared
@@ -189,6 +243,7 @@ def _save_universe_choice(page_key: str) -> None:
     """on_change callback: persist this page's widget value as the shared
     selection, so other pages pick it up on their next sync."""
     st.session_state["universe_select"] = st.session_state[page_key]
+    _persist_setting("__universe__", st.session_state[page_key])
 
 
 # --- Rebalancing-frequency selection (per universe) --------------------------
@@ -211,7 +266,9 @@ def sync_freq_widget(page_key: str, options, universe_label: Optional[str] = Non
     the per-universe map, falling back to Canada 500 -> Weekly / others ->
     Monthly. Without it, the legacy single global value is used."""
     if universe_label is None:
-        shared = st.session_state.get("rebal_freq_select", "Monthly")
+        shared = st.session_state.get("rebal_freq_select")
+        if shared is None:
+            shared = _persisted_value("freq", "Monthly")
         if shared not in options:
             shared = "Monthly"
         st.session_state["rebal_freq_select"] = shared
@@ -219,6 +276,10 @@ def sync_freq_widget(page_key: str, options, universe_label: Optional[str] = Non
         return shared
     freq_map = st.session_state.get("rebal_freq_by_universe") or {}
     st.session_state["rebal_freq_by_universe"] = freq_map
+    if universe_label not in freq_map:
+        _persisted = _persisted_value(f"freq@{universe_label}", None)
+        if _persisted is not None:
+            freq_map[universe_label] = _persisted
     default = default_freq_for_universe(universe_label)
     shared = freq_map.get(universe_label, default)
     if shared not in options:
@@ -235,6 +296,7 @@ def _save_freq_choice(page_key: str, universe_label: Optional[str] = None) -> No
     it up on their next sync."""
     value = st.session_state[page_key]
     st.session_state["rebal_freq_select"] = value
+    _persist_setting(f"freq@{universe_label}" if universe_label is not None else "freq", value)
     if universe_label is not None:
         freq_map = st.session_state.get("rebal_freq_by_universe") or {}
         freq_map[universe_label] = value
@@ -257,6 +319,10 @@ def sync_start_capital_widget(page_key: str, universe_label: str) -> float:
     Must be called BEFORE the number_input is instantiated."""
     cap_map = st.session_state.get("start_capital_by_universe") or {}
     st.session_state["start_capital_by_universe"] = cap_map
+    if universe_label not in cap_map:
+        _pv = _persisted_value(f"start_capital@{universe_label}", None)
+        if _pv is not None:
+            cap_map[universe_label] = float(_pv)
     value = cap_map.get(universe_label, default_start_capital_for_universe(universe_label))
     st.session_state[page_key] = float(value)
     return float(value)
@@ -267,6 +333,7 @@ def _save_start_capital_choice(page_key: str, universe_label: str) -> None:
     cap_map = st.session_state.get("start_capital_by_universe") or {}
     cap_map[universe_label] = float(st.session_state[page_key])
     st.session_state["start_capital_by_universe"] = cap_map
+    _persist_setting(f"start_capital@{universe_label}", cap_map[universe_label])
 
 
 # --- Portfolio size for quantity sizing (per universe) -----------------------
@@ -289,6 +356,10 @@ def sync_portfolio_size_widget(page_key: str, universe_label: str) -> float:
     Must be called BEFORE the number_input is instantiated."""
     size_map = st.session_state.get("portfolio_size_by_universe") or {}
     st.session_state["portfolio_size_by_universe"] = size_map
+    if universe_label not in size_map:
+        _pv = _persisted_value(f"portfolio_size@{universe_label}", None)
+        if _pv is not None:
+            size_map[universe_label] = float(_pv)
     value = size_map.get(universe_label, default_portfolio_size_for_universe(universe_label))
     st.session_state[page_key] = float(value)
     return float(value)
@@ -299,6 +370,7 @@ def _save_portfolio_size_choice(page_key: str, universe_label: str) -> None:
     size_map = st.session_state.get("portfolio_size_by_universe") or {}
     size_map[universe_label] = float(st.session_state[page_key])
     st.session_state["portfolio_size_by_universe"] = size_map
+    _persist_setting(f"portfolio_size@{universe_label}", size_map[universe_label])
 
 
 # --- Shared minimum-price filter (per universe) ------------------------------
@@ -309,6 +381,10 @@ def _save_portfolio_size_choice(page_key: str, universe_label: str) -> None:
 def sync_min_price_widget(page_key: str, universe_label: str, default: float) -> float:
     shared_map = st.session_state.get("min_price_by_universe") or {}
     st.session_state["min_price_by_universe"] = shared_map
+    if universe_label not in shared_map:
+        _pv = _persisted_value(f"min_price@{universe_label}", None)
+        if _pv is not None:
+            shared_map[universe_label] = _pv
     value = shared_map.get(universe_label, default)
     st.session_state[page_key] = value
     return value
@@ -318,6 +394,7 @@ def _save_min_price_choice(page_key: str, universe_label: str) -> None:
     shared_map = st.session_state.get("min_price_by_universe") or {}
     shared_map[universe_label] = st.session_state[page_key]
     st.session_state["min_price_by_universe"] = shared_map
+    _persist_setting(f"min_price@{universe_label}", shared_map[universe_label])
 
 
 # --- Shared filter widgets ---------------------------------------------------
@@ -332,7 +409,7 @@ def sync_shared_widget(page_key: str, shared_key: str, default):
     the shared value with `default` on first use). Call BEFORE the widget
     is instantiated in this run."""
     if shared_key not in st.session_state:
-        st.session_state[shared_key] = default
+        st.session_state[shared_key] = _persisted_value(shared_key, default)
     st.session_state[page_key] = st.session_state[shared_key]
     return st.session_state[shared_key]
 
@@ -341,6 +418,7 @@ def _save_shared_choice(page_key: str, shared_key: str) -> None:
     """on_change callback: persist this page's widget value as the shared
     filter selection, so the other page picks it up on its next sync."""
     st.session_state[shared_key] = st.session_state[page_key]
+    _persist_setting(shared_key, st.session_state[page_key])
 
 
 def sync_universe_filter_widget(page_key: str, name: str, universe_label: str, default):

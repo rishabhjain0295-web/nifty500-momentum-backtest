@@ -1566,8 +1566,10 @@ with st.sidebar:
     )
     weighting_mode = "equal_monthly" if weighting_label.startswith("Equal weight every") else "drift"
 
+    sync_universe_filter_widget("app_stoploss", "stoploss", universe_label, False)
     use_stoploss = st.checkbox(
-        "Per-stock stoploss", value=False,
+        "Per-stock stoploss", value=False, key="app_stoploss",
+        on_change=_save_universe_filter_choice, args=("app_stoploss", "stoploss", universe_label),
         help="Optional daily-level risk control, independent of the rebalancing period. Each "
              "stock is bought at its rebalance-day close; on any later trading day its close "
              "falls to stoploss% below where it was bought, it's sold that same close and the "
@@ -1580,11 +1582,17 @@ with st.sidebar:
     stoploss_pct = 10.0
     max_reentries = 0
     if use_stoploss:
+        sync_universe_filter_widget("app_stoploss_pct", "stoploss_pct", universe_label, 10.0)
         stoploss_pct = st.slider(
             "Stoploss (% below buy price)", min_value=1.0, max_value=50.0, value=10.0, step=1.0,
+            key="app_stoploss_pct", on_change=_save_universe_filter_choice,
+            args=("app_stoploss_pct", "stoploss_pct", universe_label),
         )
+        sync_universe_filter_widget("app_reentries", "max_reentries", universe_label, 0)
         max_reentries = st.slider(
             "Number of re-entries allowed", min_value=0, max_value=5, value=0, step=1,
+            key="app_reentries", on_change=_save_universe_filter_choice,
+            args=("app_reentries", "max_reentries", universe_label),
             help="0 = once stopped out, the slot stays in cash for the rest of the holding "
                  "period. N > 0: after a stop, if the SAME stock's close later rises back above "
                  "its original buy price for this holding period, it's bought again at the "
@@ -1592,8 +1600,11 @@ with st.sidebar:
                  "times per holding period."
         )
 
+    sync_universe_filter_widget("app_exec_lag", "exec_lag", universe_label, True)
     use_execution_lag = st.checkbox(
         f"T+1 execution (signal at {period_word}-end close, trade at next open ~9:15 AM)", value=True,
+        key="app_exec_lag", on_change=_save_universe_filter_choice,
+        args=("app_exec_lag", "exec_lag", universe_label),
         help=f"Realistic execution timing, ON by default: the rebalance ranking is still "
              f"computed from the {period_word}-end close (unchanged), but entries and exits are "
              "executed on the NEXT trading day's open -- NSE's market open, ~9:15 AM (this "
@@ -1611,8 +1622,10 @@ with st.sidebar:
             "stops/re-entries happening intra-period)."
         )
 
+    sync_universe_filter_widget("app_exit_band", "exit_band", universe_label, False)
     use_exit_band = st.checkbox(
-        "Custom exit criteria", value=False,
+        "Custom exit criteria", value=False, key="app_exit_band",
+        on_change=_save_universe_filter_choice, args=("app_exit_band", "exit_band", universe_label),
         help="Optional turnover-reduction rule. Off: a held stock exits as soon as its "
              "momentum rank falls out of the top N (same as entries). On: a held stock "
              "is only exited once its rank falls below N x (1 + exit%) -- new stocks are "
@@ -1620,8 +1633,11 @@ with st.sidebar:
     )
     exit_band_pct = 0.0
     if use_exit_band:
+        sync_universe_filter_widget("app_exit_band_pct", "exit_band_pct", universe_label, 100)
         exit_band_pct = st.slider(
             "Exit threshold (% beyond N)", min_value=0, max_value=300, value=100, step=10,
+            key="app_exit_band_pct", on_change=_save_universe_filter_choice,
+            args=("app_exit_band_pct", "exit_band_pct", universe_label),
         )
         exit_rank_preview = int(round(n_stocks * (1 + exit_band_pct / 100)))
         st.caption(
@@ -1646,8 +1662,10 @@ with st.sidebar:
             "to Monthly to use it."
         )
     else:
+        sync_universe_filter_widget("app_regime", "regime", universe_label, False)
         use_regime_filter = st.checkbox(
-            "GOLDBEES defensive rotation", value=False,
+            "GOLDBEES defensive rotation", value=False, key="app_regime",
+            on_change=_save_universe_filter_choice, args=("app_regime", "regime", universe_label),
             help="Optional regime filter. At each rebalance: while running the momentum "
                  "portfolio, if GOLDBEES's trailing return beats the Nifty 500's over the "
                  "entry lookback, switch the ENTIRE portfolio to GOLDBEES. While in GOLDBEES, "
@@ -1657,13 +1675,19 @@ with st.sidebar:
                  "gold index."
         )
     if use_regime_filter:
+        sync_universe_filter_widget("app_gold_entry", "gold_entry", universe_label, 150)
         gold_entry_lookback = st.number_input(
             "GOLDBEES entry lookback (months)", min_value=1, max_value=200, value=150, step=1,
+            key="app_gold_entry", on_change=_save_universe_filter_choice,
+            args=("app_gold_entry", "gold_entry", universe_label),
             help="Trailing-return period compared between Nifty 500 and GOLDBEES to decide "
                  "whether to switch INTO GOLDBEES."
         )
+        sync_universe_filter_widget("app_gold_exit", "gold_exit", universe_label, 55)
         gold_exit_lookback = st.number_input(
             "GOLDBEES exit lookback (months)", min_value=1, max_value=200, value=55, step=1,
+            key="app_gold_exit", on_change=_save_universe_filter_choice,
+            args=("app_gold_exit", "gold_exit", universe_label),
             help="Trailing-return period compared between Nifty 500 and GOLDBEES to decide "
                  "whether to switch BACK to the momentum portfolio."
         )
@@ -1872,8 +1896,10 @@ with st.sidebar:
         key="app_min_price", on_change=_save_min_price_choice,
         args=("app_min_price", universe_label),
     )
+    sync_universe_filter_widget("app_membership", "membership", universe_label, True)
     use_membership_filter = st.checkbox(
-        "Enforce point-in-time index membership", value=True,
+        "Enforce point-in-time index membership", value=True, key="app_membership",
+        on_change=_save_universe_filter_choice, args=("app_membership", "membership", universe_label),
         disabled=is_non_india or universe_label != "Nifty 500",
         help="If off, every stock ever downloaded is treated as always investable "
              "(survivorship-biased). If on, only stocks that were actually Nifty 500 "
@@ -1884,10 +1910,15 @@ with st.sidebar:
     )
     if is_non_india or universe_label != "Nifty 500":
         use_membership_filter = False
-    log_scale = st.checkbox("Log scale equity curve", value=True)
+    sync_universe_filter_widget("app_log_scale", "log_scale", universe_label, True)
+    log_scale = st.checkbox("Log scale equity curve", value=True, key="app_log_scale",
+                            on_change=_save_universe_filter_choice,
+                            args=("app_log_scale", "log_scale", universe_label))
 
+    sync_universe_filter_widget("app_custom_start", "custom_start", universe_label, False)
     use_custom_start = st.checkbox(
-        "Custom start date", value=False,
+        "Custom start date", value=False, key="app_custom_start",
+        on_change=_save_universe_filter_choice, args=("app_custom_start", "custom_start", universe_label),
         help="Shows what the backtest would look like if you'd started investing on a "
              "specific date, instead of from the earliest available history. The ranking "
              f"lookback still uses real price history from BEFORE this date (so the first "
@@ -1897,8 +1928,11 @@ with st.sidebar:
     )
     custom_start_date = None
     if use_custom_start:
+        sync_universe_filter_widget("app_custom_start_date", "custom_start_date", universe_label, pd.Timestamp.today() - pd.DateOffset(years=5))
         custom_start_date = st.date_input(
             "Start date", value=pd.Timestamp.today() - pd.DateOffset(years=5),
+            key="app_custom_start_date", on_change=_save_universe_filter_choice,
+            args=("app_custom_start_date", "custom_start_date", universe_label),
             min_value=pd.Timestamp("1998-01-01"),
             help="As far back as 1998-01-01 -- this app's actual price history. Without an "
                  "explicit min_value, Streamlit's date picker defaults to roughly 10 years "
@@ -1906,8 +1940,11 @@ with st.sidebar:
         )
 
     st.header("Compare against a mutual fund")
+    sync_universe_filter_widget("app_fund_choice", "compare_fund", universe_label, "None")
     fund_choice = st.selectbox(
         "Mutual fund (optional)", ["None"] + list(MUTUAL_FUNDS.keys()),
+        key="app_fund_choice", on_change=_save_universe_filter_choice,
+        args=("app_fund_choice", "compare_fund", universe_label),
         format_func=lambda n: n if n == "None" else f"[{MUTUAL_FUNDS[n]['category']}] {n}",
         help="Adds one Direct Growth mutual fund scheme alongside the Nifty 500 benchmark, "
              "everywhere the benchmark is shown -- KPIs, equity curve, drawdown. A hand-picked "
@@ -1919,8 +1956,10 @@ with st.sidebar:
     compare_fund = fund_choice if fund_choice != "None" else None
 
     st.header("MTF Leverage Overlay")
+    sync_universe_filter_widget("app_leverage", "leverage", universe_label, False)
     use_leverage = st.checkbox(
-        "Enable MTF leverage overlay", value=False, disabled=is_non_india,
+        "Enable MTF leverage overlay", value=False, disabled=is_non_india, key="app_leverage",
+        on_change=_save_universe_filter_choice, args=("app_leverage", "leverage", universe_label),
         help="Optional, two-stage drawdown-triggered leverage: adds extra MTF (Margin Trading "
              "Facility) exposure after a bad month, and more after a second bad month soon "
              "after, on top of the strategy's own returns. Applied IN PLACE to the strategy's "
@@ -1933,26 +1972,41 @@ with st.sidebar:
     if is_non_india:
         use_leverage = False
     if use_leverage:
+        sync_universe_filter_widget("app_lev_trig1", "lev_trigger1", universe_label, 7.0)
         lev_trigger1_pct = st.slider(
             "Leg 1 trigger: month return <= -X%", min_value=1.0, max_value=30.0, value=7.0, step=0.5,
+            key="app_lev_trig1", on_change=_save_universe_filter_choice,
+            args=("app_lev_trig1", "lev_trigger1", universe_label),
             help="A month with return at or below negative this % adds the first leg of leverage."
         )
+        sync_universe_filter_widget("app_lev_leg1", "lev_leg1", universe_label, 50.0)
         lev_leg1_pct = st.slider(
             "Leg 1 leverage added (%)", min_value=5.0, max_value=200.0, value=50.0, step=5.0,
+            key="app_lev_leg1", on_change=_save_universe_filter_choice,
+            args=("app_lev_leg1", "lev_leg1", universe_label),
             help="Extra exposure added as a fraction of current equity, e.g. 50% means 150% total exposure."
         )
+        sync_universe_filter_widget("app_lev_trig2", "lev_trigger2", universe_label, 5.0)
         lev_trigger2_pct = st.slider(
             "Leg 2 trigger: another month return <= -X% within 2 months of leg 1", min_value=1.0,
+            key="app_lev_trig2", on_change=_save_universe_filter_choice,
+            args=("app_lev_trig2", "lev_trigger2", universe_label),
             max_value=30.0, value=5.0, step=0.5,
             help="Within the 2 months AFTER leg 1's trigger month, a further month at or below "
                  "negative this % adds a second leg -- fires at most once per leg-1 cycle."
         )
+        sync_universe_filter_widget("app_lev_leg2", "lev_leg2", universe_label, 50.0)
         lev_leg2_pct = st.slider(
             "Leg 2 leverage added (%)", min_value=5.0, max_value=200.0, value=50.0, step=5.0,
+            key="app_lev_leg2", on_change=_save_universe_filter_choice,
+            args=("app_lev_leg2", "lev_leg2", universe_label),
             help="Additional exposure on top of leg 1, e.g. 50%+50% = 200% total exposure while both are active."
         )
+        sync_universe_filter_widget("app_lev_hold_mode", "lev_hold_mode", universe_label, "Fixed number of months")
         lev_hold_mode_label = st.radio(
             "Hold duration", ["Fixed number of months", "Until recovery above previous ATH"], index=0,
+            key="app_lev_hold_mode", on_change=_save_universe_filter_choice,
+            args=("app_lev_hold_mode", "lev_hold_mode", universe_label),
             help="Fixed months: each leg independently expires N months after its own trigger. "
                  "ATH recovery: a leg stays active until the strategy's OWN (unleveraged) NAV "
                  "recovers to X% above its all-time-high as of that leg's trigger month -- can "
@@ -1962,21 +2016,32 @@ with st.sidebar:
         lev_hold_months = 6
         lev_recovery_pct = 0.0
         if lev_hold_mode == "fixed_months":
-            lev_hold_months = st.slider("Hold duration (months)", min_value=1, max_value=36, value=6, step=1)
+            sync_universe_filter_widget("app_lev_hold_months", "lev_hold_months", universe_label, 6)
+            lev_hold_months = st.slider("Hold duration (months)", min_value=1, max_value=36, value=6, step=1,
+                                        key="app_lev_hold_months", on_change=_save_universe_filter_choice,
+                                        args=("app_lev_hold_months", "lev_hold_months", universe_label))
         else:
+            sync_universe_filter_widget("app_lev_recovery", "lev_recovery", universe_label, 0.0)
             lev_recovery_pct = st.slider(
                 "Recovery above previous ATH to revert (%)", min_value=0.0, max_value=50.0, value=0.0, step=1.0,
+                key="app_lev_recovery", on_change=_save_universe_filter_choice,
+                args=("app_lev_recovery", "lev_recovery", universe_label),
                 help="0 = reverts as soon as the strategy's NAV merely reclaims its old high."
             )
+        sync_universe_filter_widget("app_lev_interest", "lev_interest", universe_label, 10.0)
         lev_annual_interest_pct = st.number_input(
             "MTF interest rate (% per year)", min_value=0.0, value=10.0, step=0.5,
+            key="app_lev_interest", on_change=_save_universe_filter_choice,
+            args=("app_lev_interest", "lev_interest", universe_label),
             help="Charged monthly on the borrowed (leveraged) amount, deducted from equity "
                  "regardless of that month's P&L."
         )
 
     st.header("Costs & taxes (India)")
+    sync_universe_filter_widget("app_costs", "costs_taxes", universe_label, False)
     apply_costs_taxes = st.checkbox(
-        "Apply transaction costs & capital gains tax", value=False, disabled=is_non_india,
+        "Apply transaction costs & capital gains tax", value=False, disabled=is_non_india, key="app_costs",
+        on_change=_save_universe_filter_choice, args=("app_costs", "costs_taxes", universe_label),
         help="Simulates STT, stamp duty, exchange charges, slippage, and STCG/LTCG tax "
              "(with loss carryforward) on every trade implied by the rebalances above. "
              "Approximate -- not tax advice. These are Indian rules (Rs, STT, Indian "
@@ -1992,20 +2057,43 @@ with st.sidebar:
             "so it under-counts real trading costs/tax events while stoploss is on."
         )
     with st.expander("Cost & tax assumptions", expanded=False):
+        sync_universe_filter_widget("app_cost_capital", "cost_capital", universe_label, 1_000_000.0)
         capital_base = st.number_input(
             f"Capital base ({_ccy})", min_value=100_000.0, value=1_000_000.0, step=100_000.0,
+            key="app_cost_capital", on_change=_save_universe_filter_choice,
+            args=("app_cost_capital", "cost_capital", universe_label),
             help="Needed to convert % gains into absolute rupees for the LTCG exemption threshold."
         )
-        slippage_pct = st.number_input("Slippage / market impact, one-way (%)", min_value=0.0, value=0.15, step=0.05)
-        stt_pct = st.number_input("STT, each side (%)", min_value=0.0, value=0.10, step=0.01)
-        stamp_duty_pct = st.number_input("Stamp duty, buy side (%)", min_value=0.0, value=0.015, step=0.005, format="%.3f")
-        exchange_pct = st.number_input("Exchange + SEBI charges, each side (%)", min_value=0.0, value=0.0035, step=0.001, format="%.4f")
-        brokerage_pct = st.number_input("Brokerage, each side (%)", min_value=0.0, value=0.0, step=0.01)
-        gst_pct = st.number_input("GST on brokerage+exchange charges (%)", min_value=0.0, value=18.0, step=1.0)
-        stcg_rate_pct = st.number_input("STCG rate, <12mo holding (%)", min_value=0.0, value=20.0, step=1.0)
-        ltcg_rate_pct = st.number_input("LTCG rate, >=12mo holding (%)", min_value=0.0, value=12.5, step=0.5)
-        ltcg_exemption = st.number_input(f"LTCG exemption per year ({_ccy})", min_value=0.0, value=125_000.0, step=25_000.0)
-        cess_pct = st.number_input("Health & education cess on tax (%)", min_value=0.0, value=4.0, step=1.0)
+        sync_universe_filter_widget("app_cost_slippage", "cost_slippage", universe_label, 0.15)
+        slippage_pct = st.number_input("Slippage / market impact, one-way (%)", min_value=0.0, value=0.15, step=0.05, key="app_cost_slippage", on_change=_save_universe_filter_choice,
+        args=("app_cost_slippage", "cost_slippage", universe_label))
+        sync_universe_filter_widget("app_cost_stt", "cost_stt", universe_label, 0.10)
+        stt_pct = st.number_input("STT, each side (%)", min_value=0.0, value=0.10, step=0.01, key="app_cost_stt", on_change=_save_universe_filter_choice,
+        args=("app_cost_stt", "cost_stt", universe_label))
+        sync_universe_filter_widget("app_cost_stamp", "cost_stamp", universe_label, 0.015)
+        stamp_duty_pct = st.number_input("Stamp duty, buy side (%)", min_value=0.0, value=0.015, step=0.005, format="%.3f", key="app_cost_stamp", on_change=_save_universe_filter_choice,
+        args=("app_cost_stamp", "cost_stamp", universe_label))
+        sync_universe_filter_widget("app_cost_exchange", "cost_exchange", universe_label, 0.0035)
+        exchange_pct = st.number_input("Exchange + SEBI charges, each side (%)", min_value=0.0, value=0.0035, step=0.001, format="%.4f", key="app_cost_exchange", on_change=_save_universe_filter_choice,
+        args=("app_cost_exchange", "cost_exchange", universe_label))
+        sync_universe_filter_widget("app_cost_brokerage", "cost_brokerage", universe_label, 0.0)
+        brokerage_pct = st.number_input("Brokerage, each side (%)", min_value=0.0, value=0.0, step=0.01, key="app_cost_brokerage", on_change=_save_universe_filter_choice,
+        args=("app_cost_brokerage", "cost_brokerage", universe_label))
+        sync_universe_filter_widget("app_cost_gst", "cost_gst", universe_label, 18.0)
+        gst_pct = st.number_input("GST on brokerage+exchange charges (%)", min_value=0.0, value=18.0, step=1.0, key="app_cost_gst", on_change=_save_universe_filter_choice,
+        args=("app_cost_gst", "cost_gst", universe_label))
+        sync_universe_filter_widget("app_cost_stcg", "cost_stcg", universe_label, 20.0)
+        stcg_rate_pct = st.number_input("STCG rate, <12mo holding (%)", min_value=0.0, value=20.0, step=1.0, key="app_cost_stcg", on_change=_save_universe_filter_choice,
+        args=("app_cost_stcg", "cost_stcg", universe_label))
+        sync_universe_filter_widget("app_cost_ltcg", "cost_ltcg", universe_label, 12.5)
+        ltcg_rate_pct = st.number_input("LTCG rate, >=12mo holding (%)", min_value=0.0, value=12.5, step=0.5, key="app_cost_ltcg", on_change=_save_universe_filter_choice,
+        args=("app_cost_ltcg", "cost_ltcg", universe_label))
+        sync_universe_filter_widget("app_cost_ltcg_exempt", "cost_ltcg_exempt", universe_label, 125_000.0)
+        ltcg_exemption = st.number_input(f"LTCG exemption per year ({_ccy})", min_value=0.0, value=125_000.0, step=25_000.0, key="app_cost_ltcg_exempt", on_change=_save_universe_filter_choice,
+        args=("app_cost_ltcg_exempt", "cost_ltcg_exempt", universe_label))
+        sync_universe_filter_widget("app_cost_cess", "cost_cess", universe_label, 4.0)
+        cess_pct = st.number_input("Health & education cess on tax (%)", min_value=0.0, value=4.0, step=1.0, key="app_cost_cess", on_change=_save_universe_filter_choice,
+        args=("app_cost_cess", "cost_cess", universe_label))
 
     st.header("Saved Strategies")
     st.caption(
