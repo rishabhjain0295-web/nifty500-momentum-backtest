@@ -290,14 +290,22 @@ def topup_stocks():
             for _attempt in range(3):
                 try:
                     import yfinance as _yf
-                    _df = _yf.download(f"{_sym}.NS", start="2008-01-01", progress=False,
-                                       auto_adjust=False, threads=False)
-                    if _df is not None and not _df.empty:
-                        if isinstance(_df.columns, pd.MultiIndex):
-                            _df.columns = _df.columns.get_level_values(0)
+                    # Prefer whichever exchange carries the LONGER history
+                    # (.BO for BSE-first names like TIMEX, whose .NS series
+                    # starts only at its recent NSE listing).
+                    _best = None
+                    for _suf in (".NS", ".BO"):
+                        _df = _yf.download(f"{_sym}{_suf}", start="2008-01-01", progress=False,
+                                           auto_adjust=False, threads=False)
+                        if _df is not None and not _df.empty:
+                            if isinstance(_df.columns, pd.MultiIndex):
+                                _df.columns = _df.columns.get_level_values(0)
+                            if _best is None or len(_df) > len(_best):
+                                _best = _df
+                    if _best is not None:
                         _cols = [c for c in ["Adj Close", "Close", "High", "Low", "Open", "Volume"]
-                                 if c in _df.columns]
-                        _df[_cols].to_csv(STOCKS_DIR / f"{_sym}.csv")
+                                 if c in _best.columns]
+                        _best[_cols].to_csv(STOCKS_DIR / f"{_sym}.csv")
                         _ok = True
                         break
                 except Exception:

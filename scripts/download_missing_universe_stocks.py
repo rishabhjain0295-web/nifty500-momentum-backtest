@@ -23,27 +23,43 @@ MAX_RETRIES = 3
 RETRY_SLEEP = 5
 
 
-def download_one(ticker: str):
+def download_one(symbol: str):
+    """Download from whichever of .NS/.BO carries the LONGER history
+    (some names listed on BSE years before NSE -- e.g. TIMEX: .BO from
+    2002 vs .NS only from its Apr-2026 NSE listing -- and the ranking
+    needs a price at the lookback-window start, so the deeper series
+    is the right source)."""
+    best = None
     for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            df = yf.download(ticker, start=START, end=END, progress=False, auto_adjust=False, threads=False)
-            if df is not None and not df.empty:
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = df.columns.get_level_values(0)
-                return df
-            return None
-        except Exception as e:
-            if attempt == MAX_RETRIES:
-                print(f"  FAILED {ticker}: {e}", file=sys.stderr)
-                return None
-            time.sleep(RETRY_SLEEP)
+        best = None
+        for suffix in (".NS", ".BO"):
+            try:
+                df = yf.download(f"{symbol}{suffix}", start=START, end=END,
+                                 progress=False, auto_adjust=False, threads=False)
+            except Exception as e:
+                if attempt == MAX_RETRIES:
+                    print(f"  FAILED {symbol}{suffix}: {e}", file=sys.stderr)
+                continue
+            if df is None or df.empty:
+                continue
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            if best is None or len(df) > len(best):
+                best = df
+        if best is not None:
+            return best
+        time.sleep(RETRY_SLEEP)
     return None
 
 
 def main():
     all_universe_symbols: set[str] = set()
-    for f in UNIVERSES_DIR.glob("*.csv"):
-        all_universe_symbols |= set(pd.read_csv(f)["Symbol"])
+    # NSE lists only (nifty*.csv): the CA/US/merging lists in this dir use
+    # bare or IN_/CA_-prefixed symbols that are not NSE tickers.
+    for f in UNIVERSES_DIR.glob("nifty*.csv"):
+        all_universe_symbols |= set(
+            pd.read_csv(f, dtype={"Symbol": str}, keep_default_na=False)["Symbol"]
+            .str.strip().str.upper())
 
     have = {f.stem for f in STOCKS_DIR.glob("*.csv")}
     need = sorted(all_universe_symbols - have)
@@ -54,7 +70,7 @@ def main():
         out = STOCKS_DIR / f"{sym}.csv"
         if out.exists():
             continue
-        df = download_one(f"{sym}.NS")
+        df = download_one(sym)
         if df is None or df.empty:
             failed.append(sym)
             continue
