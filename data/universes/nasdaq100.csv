@@ -7,11 +7,11 @@ ADP,Automatic Data Processing,Industrials
 ADSK,Autodesk,Technology
 AEP,American Electric Power,Utilities
 ALAB,Astera Labs,Technology
-ALNY,Alnylam Pharmaceuticals,Health Care
 AMAT,Applied Materials,Technology
 AMD,Advanced Micro Devices,Technology
 AMGN,Amgen,Health Care
 AMZN,Amazon,Consumer Discretionary
+ANT,Anthropic,Technology
 APP,AppLovin,Technology
 ARM,Arm Holdings,Technology
 ASML,ASML Holding,Technology
@@ -26,13 +26,11 @@ CMCSA,Comcast,Telecommunications
 COST,Costco,Consumer Discretionary
 CPRT,Copart,Consumer Discretionary
 CRWD,CrowdStrike,Technology
-CRWV,CoreWeave,Technology
 CSCO,Cisco,Telecommunications
 CSX,CSX Corporation,Industrials
 CTAS,Cintas,Industrials
 DASH,DoorDash,Technology
 DDOG,Datadog,Technology
-DXCM,DexCom,Health Care
 EXC,Exelon,Utilities
 FANG,Diamondback Energy,Energy
 FAST,Fastenal,Industrials
@@ -40,8 +38,10 @@ FER,Ferrovial,Industrials
 FTNT,Fortinet,Technology
 GEHC,GE HealthCare,Health Care
 GILD,Gilead Sciences,Health Care
+GM,General Motors,Consumer Discretionary
 GOOG,Alphabet Inc. (Class C),Technology
 GOOGL,Alphabet Inc. (Class A),Technology
+HLT,Hilton Worldwide,Consumer Discretionary
 HON,Honeywell Technologies,Industrials
 HONA,Honeywell Aerospace,Industrials
 IDXX,Idexx Laboratories,Health Care
@@ -50,11 +50,12 @@ INTU,Intuit,Technology
 ISRG,Intuitive Surgical,Health Care
 KDP,Keurig Dr Pepper,Consumer Staples
 KLAC,KLA Corporation,Technology
+KMB,Kimberly-Clark,Consumer Staples
 LIN,Linde plc,Basic Materials
 LITE,Lumentum,Technology
 LRCX,Lam Research,Technology
 MAR,Marriott International,Consumer Discretionary
-MCHP,Microchip Technology,Technology
+MDLN,Medline Inc.,Health Care
 MDLZ,Mondelez International,Consumer Staples
 MELI,Mercado Libre,Consumer Discretionary
 META,Meta Platforms,Technology
@@ -69,7 +70,6 @@ NBIS,Nebius Group,Technology
 NFLX,"Netflix, Inc.",Consumer Discretionary
 NVDA,Nvidia,Technology
 NXPI,NXP Semiconductors,Technology
-ODFL,Old Dominion Freight Line,Industrials
 ORLY,O'Reilly Automotive,Consumer Discretionary
 PANW,Palo Alto Networks,Technology
 PAYX,Paychex,Industrials
